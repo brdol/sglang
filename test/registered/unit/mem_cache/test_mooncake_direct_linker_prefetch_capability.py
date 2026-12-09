@@ -236,12 +236,14 @@ class TestDisableHostPrefetch(CustomTestCase):
                     f"{module}.resolve_hybrid_device_pool_group",
                     return_value=pool_group,
                 ), mock.patch(
-                    f"{module}.HybridCacheController.parse_storage_backend_extra_config",
-                    return_value=({},),
-                ), mock.patch(
                     f"{module}.get_memory",
                     return_value=types.SimpleNamespace(
-                        hicache_storage_backend_extra_config=None
+                        unified_cache_external_linker_config=(
+                            '{"memory_replica_num":0,"dfs_replica_num":1}'
+                        ),
+                        hicache_storage_backend_extra_config=(
+                            '{"memory_replica_num":1,"dfs_replica_num":0}'
+                        ),
                     ),
                 ), mock.patch(
                     f"{module}.get_model",
@@ -253,6 +255,10 @@ class TestDisableHostPrefetch(CustomTestCase):
                     with self.assertRaises(SetupReached):
                         MooncakeDirectLinker(args, params, components=set())
                 self.assertIs(setup.call_args.kwargs["enable_dfs_prefetch"], False)
+                self.assertEqual(
+                    setup.call_args.args[0].extra_config,
+                    {"memory_replica_num": 0, "dfs_replica_num": 1},
+                )
 
 
 def _gloo_rank(rank, world_size, port, unavailable_rank, flag_off_rank, results):
