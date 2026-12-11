@@ -46,6 +46,13 @@ from sglang.srt.runtime_context import get_memory, get_model
 from sglang.srt.utils import freeze_gc, get_device_module
 
 logger = logging.getLogger(__name__)
+_DL_DEBUG = os.environ.get("SGLANG_DL_DEBUG", "0") == "1"
+
+
+def _dl_dbg(msg, *args):
+    if _DL_DEBUG:
+        logger.info("dl-debug " + msg, *args)
+
 _READ_PLAN_RC_PATTERN = re.compile(r"(?:^|\s)rc=(-?\d+)(?=\s|$)")
 device_module = get_device_module()
 
@@ -129,6 +136,7 @@ class LayerWiseLoadCounter:
         futures = self.futures.get(index)
         if futures is None:
             return
+        _t0 = time.perf_counter()
         try:
             futures[threshold].result()
         except BaseException as error:
@@ -151,6 +159,9 @@ class LayerWiseLoadCounter:
             # reads the traceback.
             error.__traceback__ = None
         finally:
+            _dt = time.perf_counter() - _t0
+            if _dt >= 0.1:
+                _dl_dbg("lw-wait batch=%d layer=%d %.3fs", index, threshold, _dt)
             if threshold == self.num_layers - 1:
                 self.futures.pop(index, None)
                 self.reported.discard(index)
@@ -193,6 +204,7 @@ class ReadPlanLoadCounter:
         future = self.plans.get(index)
         if future is None:
             return
+        _t0 = time.perf_counter()
         try:
             future.result().wait(threshold)
         except BaseException as error:
@@ -213,6 +225,9 @@ class ReadPlanLoadCounter:
             # layer's activations alive until the failed plan is retired.
             error.__traceback__ = None
         finally:
+            _dt = time.perf_counter() - _t0
+            if _dt >= 0.1:
+                _dl_dbg("wait batch=%d layer=%d %.3fs", index, threshold, _dt)
             if threshold == self.num_layers - 1:
                 self.plans.pop(index, None)
                 self.reported.discard(index)
@@ -364,6 +379,8 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         # master never evicts a leased object, so the refresh only buys lease
         # time; 0 keeps the refresh unconditional. Must leave enough of the
         # deployment's lease TTL to cover admission through load completion.
+        self.host_prefetch_max_bytes = 0
+        self._kv_page_bytes = 0
         if self.host_prefetch_enabled:
             self.session_refresh_age_s = _session_refresh_age_config()
             self._disable_refresh_skip_for_groups()
@@ -388,6 +405,18 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             self.host_prefetch_worker_count = min(
                 self.host_prefetch_worker_count, self.host_prefetch_limit
             )
+            self.host_prefetch_max_bytes = int(
+                getattr(
+                    server_args,
+                    "mooncake_waiting_queue_dfs_prefetch_max_bytes",
+                    1073741824,
+                )
+            )
+            if self.host_prefetch_max_bytes <= 0:
+                raise ValueError(
+                    "--mooncake-waiting-queue-dfs-prefetch-max-bytes must be "
+                    f"positive, got {self.host_prefetch_max_bytes}."
+                )
         if self.read_plan_reuse_ranges and not self.read_plan_enabled:
             raise ValueError(
                 "SGLANG_MOONCAKE_READ_PLAN_REUSE_RANGES requires "
@@ -459,12 +488,21 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         ] = Queue()
         self.offload_results: Queue[bool] = Queue()
         self.stats = {"lookup": 0, "load": 0, "offload": 0}
-        self.load_thread = threading.Thread(
-            target=self.load_thread_func,
-            daemon=True,
-            name=f"mooncake-load-tp{tp_rank}",
+        # [2026-11-30] 加载线程池：默认 1（行为不变）。27B 直通实测存储侧可并发
+        # （rdma 4 线程 put/get 达 2.5/1.6 GB/s），而单消费者会把 C8 的命中回读
+        # 串行化到 ~0.5 GB/s。SGLANG_MOONCAKE_LOAD_WORKERS=N 打开 N 个消费者。
+        self.load_worker_count = max(
+            1, int(os.environ.get("SGLANG_MOONCAKE_LOAD_WORKERS", "1"))
         )
-        self.load_thread.start()
+        self.load_threads: list[threading.Thread] = []
+        for worker_id in range(self.load_worker_count):
+            thread = threading.Thread(
+                target=self.load_thread_func,
+                daemon=True,
+                name=f"mooncake-load-tp{tp_rank}-{worker_id}",
+            )
+            self.load_threads.append(thread)
+            thread.start()
         self.host_prefetch_threads: list[threading.Thread] = []
         if self.host_prefetch_enabled:
             self.prepared_load_sessions: dict[str, list[str]] = {}
@@ -779,6 +817,7 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             return False
         if rid in self.pending_loads:
             raise RuntimeError(f"Mooncake load for rid={rid} is already queued.")
+        _dl_dbg("load rid=%s expanded=%s", rid, [(str(t.name), len(t.keys)) for t in expanded])
         self.pending_loads[rid] = expanded
         if self.host_prefetch_enabled:
             with self.host_prefetch_lock:
@@ -932,6 +971,105 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                     bases[key] = lease_base
         return ok
 
+    @staticmethod
+    def _mooncake_dfs_alignment() -> int:
+        try:
+            return max(
+                4096,
+                int(os.environ.get("MOONCAKE_DFS_ALIGNMENT", "4096") or 4096),
+            )
+        except ValueError:
+            return 4096
+
+    @staticmethod
+    def _estimate_pinned_arena_capacity(
+        object_sizes: list[int], alignment: int
+    ) -> int:
+        """Conservatively mirror Mooncake's aligned DFS arena allocation."""
+        arena_size = 0
+        for object_size in object_sizes:
+            aligned_object_size = (
+                (object_size + alignment - 1) // alignment
+            ) * alignment
+            arena_size = ((arena_size + alignment - 1) // alignment) * alignment
+            arena_size += aligned_object_size
+
+        if not arena_size:
+            return 0
+        padded_size = arena_size + alignment - 1
+        if padded_size <= 1 << 20:
+            capacity = 4 << 10
+            while capacity < padded_size:
+                capacity *= 2
+            return capacity
+        large_alignment = 2 << 20
+        return (
+            (padded_size + large_alignment - 1) // large_alignment
+        ) * large_alignment
+
+    def _get_host_prefetch_object_sizes(
+        self, transfers: list[PoolTransfer]
+    ) -> dict[str, int] | None:
+        """Map tagged storage keys to one page's exact payload size."""
+        try:
+            expanded = self.pool_group.resolve_transfers(
+                transfers, allow_partial=True, allow_missing_kv=True
+            )
+            if not expanded:
+                return None
+
+            object_sizes: dict[str, int] = {}
+            for transfer in expanded:
+                page_keys = list(transfer.keys or ())
+                if not page_keys:
+                    continue
+                component_keys, key_multiplier = (
+                    self.storage._get_hybrid_page_component_keys(
+                        page_keys, transfer
+                    )
+                )
+                pool = self.pools.get(transfer.name)
+                if pool is None or key_multiplier <= 0:
+                    return None
+
+                page_buffer_sizes = [
+                    size
+                    for component in pool.buffer_meta
+                    for _, _, size in component
+                ]
+                if (
+                    not page_buffer_sizes
+                    or len(page_buffer_sizes) % key_multiplier
+                    or len(component_keys) != len(page_keys) * key_multiplier
+                ):
+                    return None
+                buffers_per_object = len(page_buffer_sizes) // key_multiplier
+                if buffers_per_object <= 0:
+                    return None
+                object_payload_sizes = [
+                    sum(
+                        page_buffer_sizes[
+                            object_index
+                            * buffers_per_object : (object_index + 1)
+                            * buffers_per_object
+                        ]
+                    )
+                    for object_index in range(key_multiplier)
+                ]
+                tagged_keys = self.storage._tag_keys(component_keys)
+                for index, key in enumerate(tagged_keys):
+                    size = object_payload_sizes[index % key_multiplier]
+                    if size <= 0:
+                        return None
+                    object_sizes[key] = max(object_sizes.get(key, 0), size)
+            return object_sizes or None
+        except Exception:
+            logger.warning(
+                "Could not estimate Mooncake waiting-queue prefetch bytes.",
+                exc_info=True,
+            )
+            return None
+
     def submit_host_prefetch(
         self, rid: str, transfers: list[PoolTransfer]
     ) -> bool:
@@ -941,6 +1079,14 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             (transfer for transfer in transfers if transfer.name == PoolName.KV), None
         )
         if kv_transfer is None or not kv_transfer.keys:
+            return False
+        object_sizes = self._get_host_prefetch_object_sizes(transfers)
+        if not object_sizes:
+            return False
+        estimated_bytes = self._estimate_pinned_arena_capacity(
+            list(object_sizes.values()), self._mooncake_dfs_alignment()
+        )
+        if not estimated_bytes or estimated_bytes > self.host_prefetch_max_bytes:
             return False
         with self.host_prefetch_lock:
             active = sum(
@@ -955,7 +1101,22 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                 }
                 for entry in self.host_prefetch_entries.values()
             )
+            reserved_bytes = sum(
+                int(entry.get("reserved_bytes", 0))
+                for entry in self.host_prefetch_entries.values()
+                if entry.get("state")
+                in {
+                    "queued",
+                    "preparing",
+                    "reading",
+                    "dfs_prefetched",
+                    "claimed",
+                    "loading",
+                }
+            )
             if rid in self.host_prefetch_entries or active >= self.host_prefetch_limit:
+                return False
+            if reserved_bytes + estimated_bytes > self.host_prefetch_max_bytes:
                 return False
             self.host_prefetch_generation += 1
             generation = self.host_prefetch_generation
@@ -966,6 +1127,8 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                 "cancelled": False,
                 "transfers": queued_transfers,
                 "session_rid": self._host_prefetch_session_rid(rid, generation),
+                "object_sizes": object_sizes,
+                "reserved_bytes": estimated_bytes,
             }
 
         # Session creation can contact DFS. The scheduler only publishes the
@@ -1146,10 +1309,31 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                     current = self.host_prefetch_entries.get(rid)
                     if current is not entry or current.get("cancelled"):
                         cancelled = True
+                        within_budget = False
                     else:
                         cancelled = False
-                        current["state"] = "reading"
-                if cancelled:
+                        object_sizes = entry.get("object_sizes") or {}
+                        dfs_estimated_bytes = self._estimate_pinned_arena_capacity(
+                            [
+                                int(object_sizes[key])
+                                for key in dfs_keys
+                                if key in object_sizes
+                            ],
+                            self._mooncake_dfs_alignment(),
+                        )
+                        others_reserved = sum(
+                            int(other.get("reserved_bytes", 0))
+                            for other_rid, other in self.host_prefetch_entries.items()
+                            if other_rid != rid
+                        )
+                        within_budget = bool(dfs_estimated_bytes) and (
+                            others_reserved + dfs_estimated_bytes
+                            <= self.host_prefetch_max_bytes
+                        )
+                        if within_budget:
+                            current["reserved_bytes"] = dfs_estimated_bytes
+                            current["state"] = "reading"
+                if cancelled or not within_budget:
                     self._finish_host_prefetch(
                         rid, entry, session_rid, "failed"
                     )
@@ -1427,7 +1611,10 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                 success = True
                 return success
 
+            _lw_t0 = time.perf_counter()
+            _lw_layers = []
             for layer in range(self.num_layers):
+                _lw_l0 = time.perf_counter()
                 for name, (keys, locations) in batches.items():
                     meta = self.pools[name].get_prepared_layer_range_meta(
                         locations, layer
@@ -1454,6 +1641,15 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                             f"expected={expected}"
                         )
                 self.layer_done_counter.complete(counter_index, layer)
+                _lw_layers.append(time.perf_counter() - _lw_l0)
+            _lw_dt = time.perf_counter() - _lw_t0
+            _dl_dbg("lw-load layers=%d batches=%s keys=%s total=%.3fs avg=%.3fs max=%.3fs",
+                    len(_lw_layers),
+                    [str(n) for n in batches],
+                    [len(k) for k, _ in batches.values()],
+                    _lw_dt,
+                    sum(_lw_layers) / max(1, len(_lw_layers)),
+                    max(_lw_layers) if _lw_layers else 0.0)
             success = True
         except BaseException as error:
             self.layer_done_counter.fail(counter_index, error)
@@ -1684,8 +1880,10 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         counter_index: int,
         request_transfers: list[list[PoolTransfer]],
     ) -> None:
+        _t0 = time.perf_counter()
         layouts = self._prepare_read_plan_layouts(request_transfers)
         self._reselect_read_plan_sessions_if_needed(layouts)
+        _t1 = time.perf_counter()
         plan = self.storage.store.create_read_plan(
             layouts,
             self.num_layers,
@@ -1694,6 +1892,7 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             borrowed_sessions=self.host_prefetch_enabled,
             buffer_owners=self.pools,
         )
+        _t2 = time.perf_counter()
         self.layer_done_counter.bind(counter_index, plan)
         # run() and wait() release the GIL. Each layer becomes visible only after
         # every pool's bytes have been checked; the last wait includes cleanup.
@@ -1708,6 +1907,10 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             if match and int(match.group(1)) == DFS_BATCH_GET_TIMEOUT:
                 self._report_dfs_operation_timeout("read", DFS_BATCH_GET_TIMEOUT)
             raise
+        _dl_dbg("read_plan batch=%d layouts=%d keys=%s prepare=%.3fs create=%.3fs run=%.3fs",
+                counter_index, len(layouts),
+                [len(k) for k, _, _, _ in layouts],
+                _t1 - _t0, _t2 - _t1, time.perf_counter() - _t2)
 
     def offload(self, transfers: list[PoolTransfer]) -> bool:
         expanded = self.pool_group.resolve_transfers(transfers, allow_partial=True)
@@ -1809,11 +2012,13 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
 
     def close(self) -> None:
         self.reset()
-        self.load_queue.put(None)
+        for _ in self.load_threads:
+            self.load_queue.put(None)
         self.offload_queue.put(None)
         for _ in self.host_prefetch_threads:
             self.host_prefetch_queue.put(None)
-        self.load_thread.join()
+        for thread in self.load_threads:
+            thread.join()
         self.offload_thread.join()
         for thread in self.host_prefetch_threads:
             thread.join()
