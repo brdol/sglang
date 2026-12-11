@@ -4,6 +4,7 @@ import copy
 import json
 import logging
 import math
+import os
 import time
 import uuid
 from enum import Enum
@@ -1207,6 +1208,19 @@ class OpenAIServingChat(OpenAIServingBase):
                     parallel_tool_calls=request.parallel_tool_calls,
                 )
                 tool_call_constraint = ("json_schema", json_schema)
+
+        if (
+            os.getenv("SGLANG_QWEN4_SCHEMA_TOOLS_PROMPT", "0") == "1"
+            and request.tool_choice == "none"
+            and request.response_format is not None
+            and request.response_format.type == "json_schema"
+            and request.tools
+        ):
+            # The caller explicitly disables tool execution for a schema turn.
+            # Keep the definitions it provided in the prompt so a conversation
+            # can reuse its prefix. The tool parser/constraint stays disabled;
+            # the requested JSON schema remains the generation constraint.
+            tools = [item.model_dump() for item in request.tools]
 
         # When input_ids are provided, skip template tokenization entirely;
         # only stop tokens and tool_call_constraint are needed.

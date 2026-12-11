@@ -820,11 +820,6 @@ class Envs:
     # Opt HCU CUDA graph DP padding into MAX_LEN, enabling all-gather and
     # fused reduce-scatter for the pure TP-MoE DP-attention path.
     SGLANG_DP_USE_MAX_LEN = EnvBool(False)
-    # prefix_affinity DP dispatch: fall back to the least-loaded rank once the
-    # prefix owner holds this many more queued tokens than it.
-    SGLANG_DP_AFFINITY_SLACK_TOKENS = EnvInt(50000)
-    # prefix_affinity: prefixes shared by at least this many requests carry no affinity.
-    SGLANG_DP_AFFINITY_POPULAR = EnvInt(32)
     # Quantize the variable-length DP-MoE gather payload (SGLANG_DP_USE_GATHERV
     # path, prefill/extend only) to fp8-e4m3 with per-token-group-128 scales:
     # halves the gathered hidden-state bytes over NCCL; the combine
@@ -1603,8 +1598,6 @@ class Envs:
     # Optional legacy fixed GiB budget; unset retains the fraction policy.
     SGLANG_NSA_MQA_LOGITS_MEMORY_BUDGET_GB = EnvFloat(None)
     SGLANG_DSA_MQA_LOGITS_FREE_MEM_FRACTION = EnvFloat(0.2)
-    # Opt-in eager INT8 paged MQA Q-row chunks; unset preserves the V4 path.
-    SGLANG_DSV4_PAGED_MQA_LOGITS_FREE_MEM_FRACTION = EnvFloat(None)
     # Paired gfx938 LightOp sparse Page-MQA and mask-aware paged TopK.
     SGLANG_DSA_HCU_LIGHTOP_MASK_TOPK = EnvBoolWithAlias(
         False, deprecated_name="SGLANG_USE_LIGHTOP_MASK_TOPK"

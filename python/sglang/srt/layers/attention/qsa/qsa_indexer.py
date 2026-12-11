@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Tuple
 
 import torch
+import os
 
 from sglang.srt.layers.attention.qsa.kernel import (
     average_pool_qsa_keys,
@@ -126,7 +127,16 @@ class QSAIndexer(MultiPlatformOp):
         cannot run those kernels. Keep HIP on the eager prep/compress path.
         """
         if is_hip():
-            return False
+            return (
+                os.getenv("SGLANG_QSA_INDEXER_FUSED_HIP", "0") == "1"
+                and tensor.is_cuda and tensor.dtype == torch.bfloat16
+                and self.index_head_dim == 128
+                and self.rotary_emb.rotary_dim in (32, 64, 128)
+                and not getattr(self.rotary_emb, "mrope_interleaved_glm", False)
+                and len(getattr(self.rotary_emb, "mrope_section", None) or ()) in (0, 3)
+                and getattr(self.rotary_emb, "cos_sin_cache", None) is not None
+                and self.rotary_emb.cos_sin_cache.is_cuda
+            )
         return (
             tensor.is_cuda
             and tensor.dtype in (torch.bfloat16, torch.float16)
@@ -193,12 +203,14 @@ class QSAIndexer(MultiPlatformOp):
                     int(positions.max().item())
                 )
             key_state_buffer = pool.get_qsa_key_state_buffer(self.layer_id)
+            if is_hip():
+                from sglang.srt.layers.attention.qsa.qsa_indexer_hip import prep as qsa_index_q_norm_rope_store
             q = qsa_index_q_norm_rope_store(
                 qk,
                 positions.long(),
                 self.rotary_emb.cos_sin_cache,
                 self._rope_axis_map(qk.device),
-                self.q_layernorm.weight.data,
+                self.q_layernorm.gemma_weight if is_hip() else self.q_layernorm.weight.data,
                 cache_loc[: qk.shape[0]].long(),
                 key_state_buffer.view(key_state_buffer.shape[0], -1),
                 pool.qsa_rope_position_buffer,
@@ -252,6 +264,8 @@ class QSAIndexer(MultiPlatformOp):
         if source_rope is None:
             source_rope = pool.qsa_rope_position_buffer
         compressed_buffer = pool.get_qsa_compressed_k_buffer(self.layer_id)
+        if is_hip():
+            from sglang.srt.layers.attention.qsa.qsa_indexer_hip import compress as qsa_index_k_compress_store
         qsa_index_k_compress_store(
             source_keys.reshape(source_keys.shape[0], -1)
             .contiguous()
@@ -260,7 +274,7 @@ class QSAIndexer(MultiPlatformOp):
             source_rope,
             self.rotary_emb.cos_sin_cache,
             self._rope_axis_map(source_keys.device),
-            self.k_layernorm.weight.data,
+            self.k_layernorm.gemma_weight if is_hip() else self.k_layernorm.weight.data,
             write_locs.to(torch.int32),
             compressed_buffer.view(compressed_buffer.shape[0], -1),
             self.compress_ratio,

@@ -22,6 +22,7 @@ import logging
 from contextlib import nullcontext
 from typing import Any, Dict, Iterable, List, Optional, Tuple, Union
 
+import os
 import torch
 import torch.nn.functional as F
 from torch import nn
@@ -172,6 +173,9 @@ def can_fuse_shared_expert(
     return True
 
 
+_QWEN4_SHARED70_SELECTED = False
+
+
 class Qwen2MoeMLP(nn.Module):
     def __init__(
         self,
@@ -250,6 +254,33 @@ class Qwen2MoeMLP(nn.Module):
         x,
     ):
         gate_up, _ = self.gate_up_proj(x)
+        if (
+            os.getenv("SGLANG_QWEN4_SHARED_SILU70", "0") == "1"
+            and isinstance(gate_up,torch.Tensor)
+            and (gate_up.shape == (1,320) or (
+                os.getenv("SGLANG_QWEN4_M2_SHARED", "0") == "1" and gate_up.shape == (2,320)))
+            and gate_up.dtype == torch.bfloat16 and gate_up.is_contiguous()
+            and not self.down_proj.reduce_results and self.down_proj.input_is_parallel
+            and not self.down_proj.use_decode_attn_tp and self.down_proj.bias is None
+            and self.down_proj.weight.shape == (160,2560)
+            and self.down_proj.weight.stride() == (1,160)
+            and self.down_proj.weight.dtype == torch.int8
+            and torch.cuda.get_device_properties(gate_up.device).gcnArchName.split(":")[0] == "gfx928"
+        ):
+            scheme=getattr(self.down_proj,"scheme",None)
+            if (
+                type(scheme).__name__ == "CompressedTensorsW8A8Int8"
+                and not scheme.is_static_input_scheme and scheme.input_symmetric
+                and scheme.w8a8_strategy == 3 and getattr(scheme.strategy,"value",scheme.strategy) == "channel"
+                and self.down_proj.weight_scale.numel() == 2560
+                and self.down_proj.weight_scale.is_contiguous()
+            ):
+                global _QWEN4_SHARED70_SELECTED
+                if not _QWEN4_SHARED70_SELECTED:
+                    logger.info("gfx928 INT8 shared expert SiLU-quant-GEMV enabled")
+                    _QWEN4_SHARED70_SELECTED = True
+                from sglang.srt.layers.qwen4_shared_silu70 import run
+                return run(gate_up,self.down_proj.weight,self.down_proj.weight_scale,bn=64 if gate_up.shape[0] == 2 else 32,warps=4,round_act=True)
         if self._enable_silu_fp4_quant_fusion and not isinstance(gate_up, tuple):
             x, _ = self.down_proj(self._silu_fp4_quant_fused(gate_up))
             return x

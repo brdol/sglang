@@ -199,13 +199,13 @@ def sparse_gqa_fwd_interface_triton(
         torch.cuda.get_device_properties(q.device), "gcnArchName", ""
     ).split(":", 1)[0]
     if (
-        device_arch == "gfx936"
+        device_arch in ("gfx928", "gfx936")
         and head_dim == 256
         and not kv_is_fp8
         and block_n == 64
         and stages == 2
     ):
-        # The non-chunked prefill path has the same gfx936 LDS requirement as
+        # The non-chunked prefill path has the same 64-KiB LDS requirement as
         # chunk prefill, so apply the same measured size-dependent fallback.
         if total_q <= 64:
             stages = 1
@@ -388,13 +388,13 @@ def _launch_sparse_gqa_chunk_prefill(
         torch.cuda.get_device_properties(q.device), "gcnArchName", ""
     ).split(":", 1)[0]
     if (
-        device_arch == "gfx936"
+        device_arch in ("gfx928", "gfx936")
         and head_dim == 256
         and not kv_is_fp8
         and block_n == 64
         and stages == 2
     ):
-        # BLOCK_N=64/stages=2 needs 67584 bytes of LDS on gfx936, exceeding
+        # BLOCK_N=64/stages=2 needs 67584 bytes of LDS on gfx928/gfx936, exceeding
         # its 65536-byte limit. Keep the faster 64/1 config through 64 query
         # rows; with more rows the measured 32/2 config is faster.
         if total_q <= 64:
@@ -482,7 +482,14 @@ def sparse_gqa_fwd_interface_triton_ck(
     v_scale: Optional[float] = None,
 ):
     k, v = k.contiguous(), v.contiguous()
-    max_q = int((cu_q[1:] - cu_q[:-1]).max().item())
+    # Graph capture cannot synchronize a GPU scalar to the host. The total
+    # query count is a safe static upper bound; the kernel masks rows outside
+    # each request using cu_q. Keep the tighter grid for eager execution.
+    max_q = (
+        q.shape[0]
+        if torch.cuda.is_current_stream_capturing()
+        else int((cu_q[1:] - cu_q[:-1]).max().item())
+    )
     return _launch_sparse_gqa_chunk_prefill(
         q, k, v, indices, cu_q, cu_k, kv_lens, scale, max_q, k_scale, v_scale
     )

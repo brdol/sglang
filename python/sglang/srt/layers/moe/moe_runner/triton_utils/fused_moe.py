@@ -13,6 +13,7 @@ import functools
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 import torch
+import logging
 import torch.nn.functional as F
 import triton
 import triton.language as tl
@@ -69,6 +70,8 @@ _is_musa = is_musa()
 _use_lightop = get_bool_env_var("SGLANG_USE_LIGHTOP")
 _use_aiter_moe = get_bool_env_var("SGLANG_ROCM_USE_AITER_MOE", default="true")
 _aiter_w4a16_moec_inplace_scale_keys: set[Any] = set()
+_qwen4_small_moe_diagnostics = False
+_qwen4_small_moe_selected = False
 
 
 if _is_cuda:
@@ -422,6 +425,72 @@ def fused_experts(
     use_int4_w4a8: bool = False,
     fuse_swiglu_interleaved: bool = False,
 ):
+    global _qwen4_small_moe_diagnostics, _qwen4_small_moe_selected
+    cfg = moe_runner_config
+    if (
+        _is_hcu and get_bool_env_var("SGLANG_QWEN4_INT8_GEMV", default="false")
+        and hidden_states.ndim == 2 and 0 < hidden_states.shape[0] <= 4
+        and hidden_states.shape[1] == 2560 and hidden_states.dtype == torch.bfloat16
+        and w1.shape == (512, 320, 2560) and w2.shape == (512, 2560, 160)
+        and w1.dtype == w2.dtype == torch.int8
+        and hidden_states.is_contiguous() and w1.is_contiguous() and w2.is_contiguous()
+        and use_int8_w8a8 and per_channel_quant and block_shape is None
+        and w1_scale is not None and w2_scale is not None
+        and w1_scale.is_contiguous() and w2_scale.is_contiguous()
+        and w1_scale.numel() == 512 * 320 and w2_scale.numel() == 512 * 2560
+        and w1_scale.dtype == w2_scale.dtype == torch.float32
+        and topk_output.topk_ids.shape == (hidden_states.shape[0], 10)
+        and cfg.activation == "silu" and cfg.is_gated and not fuse_swiglu_interleaved
+        and not cfg.no_combine and not cfg.apply_router_weight_on_input
+        and cfg.routed_scaling_factor in (None, 1.0)
+        and not cfg.use_tp_all_gather_activation and cfg.num_fused_shared_experts in (None, 0)
+        and cfg.gemm1_alpha is None and cfg.gemm1_beta is None
+        and cfg.gemm1_clamp_limit is None and cfg.swiglu_limit is None
+        and b1 is None and b2 is None and a1_q is None
+        and not any((use_fp8_w8a8, use_int8_w8a16, use_int4_w4a16, use_int4_w4a8, use_mxfp4_w4a16, use_mxfp4_w4a8))
+        and torch.cuda.get_device_properties(hidden_states.device).gcnArchName.split(":", 1)[0] == "gfx928"
+    ):
+        if not _qwen4_small_moe_selected:
+            _qwen4_small_moe_selected = True
+            logging.getLogger(__name__).info("Qwen4 channel W8A8 single-token MoE: using gfx928 INT8 GEMV")
+        from sglang.srt.layers.moe.moe_runner.triton_utils.qwen4_int8_gemv import run
+        return run(hidden_states, w1, w2, w1_scale, w2_scale,
+                   topk_output.topk_weights, topk_output.topk_ids, inplace=cfg.inplace)
+    if _is_hcu and get_bool_env_var("SGLANG_QWEN4_SMALL_MOE", default="false") and hidden_states.shape == (1, 2560) and not _qwen4_small_moe_diagnostics:
+        _qwen4_small_moe_diagnostics = True
+        logging.getLogger(__name__).info("Qwen4 single-token MoE: w1=%s strides=%s w2=%s strides=%s config=%s", tuple(w1.shape), w1.stride(), tuple(w2.shape), w2.stride(), {key:getattr(cfg,key) for key in ("activation","is_gated","gate_up_interleaved","no_combine","apply_router_weight_on_input","routed_scaling_factor","use_tp_all_gather_activation","num_fused_shared_experts","gemm1_alpha","gemm1_beta","gemm1_clamp_limit","swiglu_limit")})
+    if (
+        _is_hcu
+        and get_bool_env_var("SGLANG_QWEN4_SMALL_MOE", default="false")
+        and hidden_states.shape == (1, 2560)
+        and hidden_states.dtype == torch.bfloat16
+        and w1.shape == (512, 160, 2560)
+        and w2.shape == (512, 2560, 80)
+        and w1.dtype == w2.dtype == torch.bfloat16
+        and hidden_states.is_contiguous() and w1.is_contiguous() and w2.is_contiguous()
+        and topk_output.topk_ids.shape == (1, 10)
+        and cfg.activation == "silu" and cfg.is_gated
+        and not cfg.no_combine
+        and not cfg.apply_router_weight_on_input
+        and cfg.routed_scaling_factor in (None, 1.0)
+        and not cfg.use_tp_all_gather_activation
+        and cfg.num_fused_shared_experts in (None, 0)
+        and cfg.gemm1_alpha is None and cfg.gemm1_beta is None
+        and cfg.gemm1_clamp_limit is None and cfg.swiglu_limit is None
+        and b1 is None and b2 is None
+        and a1_q is None and not use_int4_w4a8 and not fuse_swiglu_interleaved
+        and not any((use_fp8_w8a8, use_int8_w8a8, use_int8_w8a16,
+                     use_int4_w4a16, use_mxfp4_w4a16, use_mxfp4_w4a8))
+        and torch.cuda.get_device_properties(hidden_states.device).gcnArchName.split(":", 1)[0] == "gfx928"
+    ):
+        if not _qwen4_small_moe_selected:
+            _qwen4_small_moe_selected = True
+            logging.getLogger(__name__).info("Qwen4 single-token MoE: using gfx928 fused GEMV")
+        from sglang.srt.layers.moe.moe_runner.triton_utils.qwen4_small_moe import qwen4_small_moe
+        return qwen4_small_moe(
+            hidden_states, w1, w2, None, None,
+            topk_output.topk_weights, topk_output.topk_ids, inplace=cfg.inplace)
+
     topk_weights, topk_ids, _ = topk_output
     filter_expert = (
         moe_runner_config.num_experts is None
@@ -777,6 +846,36 @@ def fused_experts_impl_aiter(
     )
 
 
+
+_qwen4_native_w1_bounds = {}
+
+
+def _qwen4_native_w1_integer_bound(w1):
+    # Serving weights are immutable for a captured graph's lifetime. Validate
+    # the actual loaded tensor, not only checkpoint metadata or a random test.
+    # For any int8 activation a: |sum(a*w)| <= 128*sum(abs(w)). This also
+    # bounds EVERY partial sum. Below 2**24 every integer is exact in FP32,
+    # independently of K tiling. Unverified/oversized weights keep K=64.
+    if w1.dtype != torch.int8:
+        return False
+    try:
+        version = w1._version
+    except RuntimeError:
+        return False
+    key = (w1.data_ptr(), version, tuple(w1.shape), tuple(w1.stride()), str(w1.device))
+    entry = _qwen4_native_w1_bounds.get(key)
+    if entry is not None:
+        return entry[1] * 128 < 2**24
+    if torch.cuda.is_current_stream_capturing():
+        return False
+    with torch.no_grad():
+        bound = int(w1.to(torch.int16).abs().sum(dim=-1, dtype=torch.int32).amax().item())
+    _qwen4_native_w1_bounds[key] = (w1.detach(), bound)
+    logging.getLogger(__name__).info("Qwen4 native INT8 loaded W1 max L1=%s, bound=%s, exact_FP32=%s, ptr=%s",
+                bound, bound * 128, bound * 128 < 2**24, w1.data_ptr())
+    return bound * 128 < 2**24
+
+
 def _prepare_fused_moe_run(
     hidden_states: torch.Tensor,
     w1: torch.Tensor,
@@ -824,6 +923,26 @@ def _prepare_fused_moe_run(
         per_channel_quant=per_channel_quant,
         return_down_config=True,
     )
+    if (
+        _is_hcu and get_bool_env_var("SGLANG_QWEN4_NATIVE16_SAFE", default="false")
+        and 8 < num_tokens <= 16 and use_int8_w8a8 and per_channel_quant
+        and block_shape is None and w1.shape == (512,320,2560) and w2.shape == (512,2560,160)
+        and topk_ids.shape == (num_tokens,10)
+        and config.get("BLOCK_SIZE_M") == 16 and config.get("BLOCK_SIZE_K") == 64
+        and config.get("GROUP_SIZE_M") == 1
+        and torch.cuda.get_device_properties(hidden_states.device).gcnArchName.split(":",1)[0] == "gfx928"
+    ):
+        # Native INT8 uses FP32 partial sums. Preserve the original up K=64
+        # loop and quantization/activation/epilogues. Retile only its N axis.
+        # Down K=160 has integer magnitude <=160*128*128<2**24, so every
+        # partial/total integer is exactly representable in FP32 at K=256.
+        config = {'BLOCK_SIZE_M': 16, 'BLOCK_SIZE_N': 64, 'BLOCK_SIZE_K': 64, 'GROUP_SIZE_M': 1, 'num_warps': 4, 'num_stages': 1}
+        down_config = {'BLOCK_SIZE_M': 16, 'BLOCK_SIZE_N': 128, 'BLOCK_SIZE_K': 256, 'GROUP_SIZE_M': 1, 'num_warps': 4, 'num_stages': 1}
+        if (
+            get_bool_env_var("SGLANG_QWEN4_NATIVE16_BOUNDED", default="false")
+            and _qwen4_native_w1_integer_bound(w1)
+        ):
+            config = dict(config, BLOCK_SIZE_N=32, BLOCK_SIZE_K=1024)
     down_moe_use_tma = (
         _down_moe_use_tma()
         and down_config is not None
@@ -1076,18 +1195,14 @@ def _fused_moe_kernel_sequence(
             # Two paths gated by SGLANG_OPT_SWIGLU_CLAMP_FUSION:
             #   fusion=True: clamp fused into act_and_mul_triton or silu_and_mul_clamp
             #   fusion=False: explicit clamp_ on intermediate_cache1 (path checker)
-            # WeLM uses other limits (e.g. 30); clamp(silu(g)) == silu(clamp(g))
-            # to well below bf16 resolution for limits this large.
-            assert swiglu_limit == 10 or (_is_hip and swiglu_limit >= 10)
+            assert swiglu_limit == 10
             assert intermediate_cache1.shape == (total_tokens, N)
             assert _is_cuda or _is_hip, "DeepSeek V4 only supports CUDA/HIP downstream"
 
             swiglu_limit_for_triton: Optional[float] = None
             swiglu_limit_for_silu_and_mul_clamp: Optional[float] = None
 
-            if envs.SGLANG_OPT_SWIGLU_CLAMP_FUSION.get() and (
-                filter_expert or _is_cuda
-            ):
+            if envs.SGLANG_OPT_SWIGLU_CLAMP_FUSION.get():
                 if filter_expert:
                     swiglu_limit_for_triton = swiglu_limit
                 else:
@@ -1582,6 +1697,7 @@ def fused_moe(
     Returns:
     - torch.Tensor: The output tensor after applying the MoE layer.
     """
+
     if _use_sgl_xpu:
         topk_weight, topk_ids, _ = topk_output
         from sgl_kernel import fused_experts as sgl_fused_experts

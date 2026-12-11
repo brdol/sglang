@@ -27,10 +27,84 @@ torch.compile path, which uses proper GEMM kernels.
 from __future__ import annotations
 
 import torch
+import os
 import triton
 import triton.language as tl
 
 _FUSED_MIX_MAX_ROWS = 16
+
+
+@triton.jit
+def _hc_down_partial(
+    x, down, partial, ROWS: tl.constexpr, K: tl.constexpr,
+    RANK: tl.constexpr, BK: tl.constexpr, BN: tl.constexpr,
+):
+    n = tl.program_id(0) * BN + tl.arange(0, BN)
+    chunk = tl.program_id(1)
+    k = chunk * BK + tl.arange(0, BK)
+    m = tl.arange(0, 16)
+    a = tl.load(x + m[:, None] * K + k[None, :], m[:, None] < ROWS, other=0)
+    b = tl.load(down + n[:, None] * K + k[None, :], n[:, None] < RANK, other=0)
+    acc = tl.dot(a, tl.trans(b))
+    tl.store(partial + (chunk * ROWS + m[:, None]) * RANK + n[None, :],
+             acc, (m[:, None] < ROWS) & (n[None, :] < RANK))
+
+
+@triton.jit
+def _hc_reduce_silu(
+    partial, activated, ROWS: tl.constexpr, RANK: tl.constexpr,
+    CHUNKS: tl.constexpr, S: tl.constexpr, HC: tl.constexpr,
+):
+    i = tl.program_id(0) * 128 + tl.arange(0, 128)
+    s = tl.arange(0, S)
+    values = tl.load(partial + s[:, None] * ROWS * RANK + i[None, :],
+                     (s[:, None] < CHUNKS) & (i[None, :] < ROWS * RANK), other=0)
+    value = tl.sum(values, axis=0) / HC
+    value = value * tl.sigmoid(value)
+    tl.store(activated + i, value, i < ROWS * RANK)
+
+
+@triton.jit
+def _hc_up_mix(
+    x, activated, up, output, ROWS: tl.constexpr, HS: tl.constexpr,
+    RANK: tl.constexpr, HC: tl.constexpr, BJ: tl.constexpr, BR: tl.constexpr,
+):
+    m = tl.arange(0, 16)
+    j = tl.program_id(0) * BJ + tl.arange(0, BJ)
+    g = tl.arange(0, HC)
+    gj = tl.reshape(g[:, None] * HS + j[None, :], (HC * BJ,))
+    r = tl.arange(0, BR)
+    acc = tl.zeros((16, HC * BJ), tl.float32)
+    for r0 in range(0, RANK, BR):
+        a = tl.load(activated + m[:, None] * RANK + (r0+r[None, :]),
+                    (m[:, None] < ROWS) & ((r0+r[None, :]) < RANK), other=0)
+        b = tl.load(up + gj[:, None] * RANK + r0+r[None, :],
+                    (r0+r[None, :]) < RANK, other=0)
+        acc = tl.dot(a, tl.trans(b), acc)
+    gate = tl.sigmoid(tl.reshape(acc, (16, HC, BJ)))
+    residual = tl.load(x + m[:, None, None] * HC * HS + g[None, :, None] * HS + j[None, None, :],
+                       m[:, None, None] < ROWS, other=0).to(tl.float32)
+    result = tl.sum(gate * residual, axis=1) / HC
+    tl.store(output + m[:, None] * HS + j[None, :], result, m[:, None] < ROWS)
+
+
+def fused_hc_mix_split(x, down, up, hc, hs):
+    rows, k = x.shape
+    rank = down.shape[0]
+    chunks = triton.cdiv(k, 512)
+    partial = torch.empty((chunks, rows, rank), device=x.device, dtype=torch.float32)
+    activated = torch.empty((rows, rank), device=x.device, dtype=x.dtype)
+    output = torch.empty((rows, hs), device=x.device, dtype=x.dtype)
+    _hc_down_partial[(triton.cdiv(rank, 32), chunks)](
+        x, down, partial, ROWS=rows, K=k, RANK=rank, BK=512, BN=32,
+        num_warps=4, num_stages=1)
+    _hc_reduce_silu[(triton.cdiv(rows * rank, 128),)](
+        partial, activated, ROWS=rows, RANK=rank, CHUNKS=chunks,
+        S=triton.next_power_of_2(chunks), HC=hc, num_warps=4, num_stages=1)
+    _hc_up_mix[(triton.cdiv(hs, 16),)](
+        x, activated, up, output, ROWS=rows, HS=hs, RANK=rank, HC=hc,
+        BJ=16, BR=64, num_warps=4, num_stages=1)
+    return output
 
 
 @triton.jit
@@ -96,7 +170,7 @@ def _hc_mix_persistent_kernel(
         tl.atomic_add(
             t_raw_ptr + offs_m[:, None] * LOWRANK + n[None, :],
             acc,
-            mask=mask_n[None, :],
+            mask=mask_m[:, None] & mask_n[None, :],
             sem="relaxed",
             scope="gpu",
         )
@@ -214,6 +288,25 @@ def fused_hc_mix(
     lowrank = w_down.shape[0]
     rows_pad = 16
     device = hyper_input_normed.device
+    arch = getattr(torch.cuda.get_device_properties(device), "gcnArchName", "").split(":", 1)[0]
+    if (
+        arch == "gfx928" and 0 < rows <= 16 and k == 10240
+        and lowrank == 320 and hc == 4 and hs == 2560
+    ):
+        # K100's device-wide software barriers dominate the persistent path.
+        # Three stream-ordered kernels retain BF16 projections and FP32 sums.
+        if (
+            rows == 1 and os.getenv("SGLANG_QWEN4_HC_GEMV", "0") == "1"
+            and hyper_input_normed.dtype == torch.bfloat16
+            and w_down.dtype == torch.bfloat16 and w_up.dtype == torch.bfloat16
+            and hyper_input_normed.is_contiguous() and w_down.is_contiguous() and w_up.is_contiguous()
+        ):
+            from sglang.srt.layers.hc_gemv import run
+            return run(hyper_input_normed, w_down, w_up, hc, hs, 1, 8)
+        if rows == 2 and hyper_input_normed.dtype == torch.bfloat16 and os.getenv("SGLANG_QWEN4_M2_HC", "0") == "1":
+            from sglang.srt.layers.qwen4_hc_m2 import run
+            return run(hyper_input_normed,w_down,w_up,hc,hs)
+        return fused_hc_mix_split(hyper_input_normed, w_down, w_up, hc, hs)
     num_ctas = torch.cuda.get_device_properties(device).multi_processor_count
     t_raw = torch.empty((rows_pad, lowrank), dtype=torch.float32, device=device)
     out = torch.empty(

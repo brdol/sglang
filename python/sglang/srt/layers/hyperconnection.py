@@ -290,6 +290,18 @@ class GatedResidual(HyperConnectionBase):
 
     def combine(self, block_output: torch.Tensor, residuals) -> torch.Tensor:
         hyper_input, hyper_input_normed = residuals
+        import os
+        if (
+            os.getenv("SGLANG_QWEN4_HC_COMBINE70", "0") == "1"
+            and block_output.shape == (1,2560) and hyper_input.shape == (1,10240)
+            and self.hc_count == 4 and self.hidden_size == 2560
+            and block_output.dtype == hyper_input.dtype == hyper_input_normed.dtype == self.block_inject_weight.weight.dtype == torch.bfloat16
+            and block_output.is_contiguous() and hyper_input.is_contiguous() and hyper_input_normed.is_contiguous()
+            and self.block_inject_weight.weight.is_contiguous()
+            and torch.cuda.get_device_properties(block_output.device).gcnArchName.split(":")[0] == "gfx928"
+        ):
+            from sglang.srt.layers.hc_combine70 import run
+            return run(block_output,hyper_input,hyper_input_normed,self.block_inject_weight.weight,warps=4)
         assert hyper_input.shape[-1] == self.hc_count * self.hidden_size
         assert block_output.shape[-1] == self.hidden_size
         if block_output.shape[0] == 0:

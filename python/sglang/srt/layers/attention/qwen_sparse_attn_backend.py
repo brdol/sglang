@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import logging
 import math
+import os
 from copy import copy
 from functools import lru_cache
 from typing import Dict, Optional, Tuple
@@ -387,17 +388,22 @@ class QwenSparseAttnBackend(AttentionBackend):
             )
 
     @staticmethod
-    def _speculative_max_row_length(forward_batch, sequence_lengths) -> int:
+    def _speculative_max_row_length(
+        forward_batch, sequence_lengths, column_capacity: Optional[int] = None
+    ) -> int:
         """Column bound for the token-slot gather on speculative paged rows.
 
         Row lengths live only on device there (they come from the batch's
         positions, which depend on the accepted-token count), so bound them
         with the host-resident request lengths plus the draft window instead
         of syncing every forward. A few extra columns are harmless; a missing
-        CPU mirror falls back to one small readback.
+        CPU mirror can use the request table's static capacity. The GPU row
+        lengths still mask unused columns, without a device-to-host barrier.
         """
         seq_lens_cpu = forward_batch.seq_lens_cpu
         if seq_lens_cpu is None or seq_lens_cpu.numel() == 0:
+            if column_capacity is not None:
+                return max(1, column_capacity)
             logger.warning_once(
                 "QSA speculative metadata without CPU request lengths: the "
                 "token-slot bound reads them back once per forward"
@@ -427,6 +433,22 @@ class QwenSparseAttnBackend(AttentionBackend):
                 "QSA speculative query rows cannot be mapped to an empty batch: "
                 f"rows={num_rows}"
             )
+        spec_info = getattr(forward_batch, "spec_info", None)
+        window = int(getattr(spec_info, "num_tokens_per_req", 0) or 0)
+        if (
+            forward_batch.forward_mode.is_draft_extend_v2()
+            and window > 0
+            and num_rows == batch_size * window
+            and not getattr(spec_info, "num_front_tokens", 0)
+        ):
+            # EAGLE v2 draft-extend writes a fixed token window per request.
+            # Derive its map from that structural contract instead of reading
+            # length staging buffers back from a busy HIP stream. Ragged and
+            # DP-padded layouts retain the checked general path below.
+            return torch.arange(
+                batch_size, dtype=torch.long,
+                device=forward_batch.req_pool_indices.device,
+            ).repeat_interleave(window)
         extend_seq_lens = getattr(forward_batch, "extend_seq_lens", None)
         if extend_seq_lens is not None:
             # Draft-extend carries the accepted length per request.  DP batch
@@ -768,7 +790,7 @@ class QwenSparseAttnBackend(AttentionBackend):
                 0, row_to_request
             )
             max_length = self._speculative_max_row_length(
-                forward_batch, sequence_lengths
+                forward_batch, sequence_lengths, self.req_to_token.shape[1]
             )
             token_slot_table = self.req_to_token[
                 row_req_pool_indices.long(), :max_length
@@ -1960,6 +1982,24 @@ class QwenSparseAttnBackend(AttentionBackend):
 
         metadata = self._resolve_metadata(forward_batch)
         topk_indices = topk_indices.to(torch.int32).contiguous()
+        if (
+            is_hip() and os.environ.get("SGLANG_QWEN4_PAGED_SPARSE", "0") == "1"
+            and layout == "hcu_fa" and head_dim == 256
+            and q.dtype == k_buffer.dtype == v_buffer.dtype == torch.bfloat16
+            and layer.tp_q_head_num % num_kv_heads == 0
+            and 1 <= layer.tp_q_head_num // num_kv_heads <= 16
+        ):
+            from sglang.srt.layers.attention.qsa.qsa_paged_decode import paged_sparse_decode
+            output = paged_sparse_decode(
+                q, k_buffer, v_buffer, topk_indices,
+                self.req_to_token_pool.req_to_token,
+                metadata.row_req_pool_indices
+                if metadata.row_req_pool_indices is not None
+                else forward_batch.req_pool_indices,
+                metadata.sequence_lengths, layer.scaling,
+                block_n=32 if q.shape[0] == 1 else 64,
+            )
+            return output.reshape(q.shape[0], -1)
         trtllm_decode = _resolve_trtllm_sparse_decode()
         if trtllm_decode is not None:
             return self._forward_trtllm_sparse(

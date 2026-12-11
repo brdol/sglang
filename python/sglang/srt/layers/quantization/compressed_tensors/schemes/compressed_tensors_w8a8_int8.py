@@ -310,6 +310,41 @@ class CompressedTensorsW8A8Int8(CompressedTensorsLinearScheme):
         input_quant_args: Optional[list[torch.Tensor]] = None,
         silu_quant_args: Optional[list[torch.Tensor]] = None,
     ) -> torch.Tensor:
+        if (
+            os.getenv("SGLANG_QWEN4_BATCH16", "0") == "1"
+            and x.ndim == 2 and 1 < x.shape[0] <= 8 and x.dtype == torch.bfloat16
+            and x.is_contiguous() and self.w8a8_strategy == 3
+            and self.strategy == QuantizationStrategy.CHANNEL and self.input_symmetric
+            and not self.is_static_input_scheme and input_quant_args is None and silu_quant_args is None
+            and layer.weight.ndim == 2 and layer.weight.dtype == torch.int8
+            and layer.weight.shape[0] == x.shape[1] and layer.weight.stride() == (1,x.shape[1])
+            and layer.weight_scale.is_contiguous() and layer.weight_scale.numel() == layer.weight.shape[1]
+            and bias is None and _use_kme_hipblaslt(x.device)
+        ):
+            params = {(8, 1536, 2560): {'bn': 32, 'bk': 128, 'warps': 4}, (4, 3584, 2560): {'bn': 32, 'bk': 128, 'warps': 4}, (8, 3584, 2560): {'bn': 32, 'bk': 128, 'warps': 4}, (8, 2560, 160): {'bn': 32, 'bk': 128, 'warps': 4}, (4, 2560, 3072): {'bn': 32, 'bk': 128, 'warps': 4}, (8, 2560, 3072): {'bn': 32, 'bk': 128, 'warps': 4}, (2, 4096, 2560): {'bn': 64, 'bk': 256, 'warps': 4}, (4, 4096, 2560): {'bn': 64, 'bk': 256, 'warps': 4}, (8, 4096, 2560): {'bn': 32, 'bk': 128, 'warps': 4}}.get((x.shape[0],layer.weight.shape[1],x.shape[1]))
+            if params is not None:
+                from sglang.srt.layers.quantization.compressed_tensors.schemes.int8_batch16 import run
+                return run(x,layer.weight,layer.weight_scale,**params)
+
+        if (
+            os.getenv("SGLANG_QWEN4_INT8_FUSED_LINEAR", "0") == "1"
+            and x.ndim == 2 and 0 < x.shape[0] <= 8 and x.dtype == torch.bfloat16
+            and x.is_contiguous() and self.w8a8_strategy == 3
+            and self.strategy == QuantizationStrategy.CHANNEL and self.input_symmetric
+            and not self.is_static_input_scheme
+            and input_quant_args is None and silu_quant_args is None
+            and layer.weight.ndim == 2 and layer.weight.dtype == torch.int8
+            and layer.weight.shape[0] == x.shape[1]
+            and layer.weight.stride() == (1, x.shape[1])
+            and 0 < x.shape[1] <= 4096 and 0 < layer.weight.shape[1] <= 65536
+            and layer.weight_scale.is_contiguous()
+            and layer.weight_scale.numel() == layer.weight.shape[1]
+            and (bias is None or (bias.is_contiguous() and bias.dtype == x.dtype and bias.shape == (layer.weight.shape[1],)))
+            and _use_kme_hipblaslt(x.device)
+        ):
+            from sglang.srt.layers.quantization.compressed_tensors.schemes.int8_linear_gemv import run_fused
+            return run_fused(x, layer.weight, layer.weight_scale, bias)
+
         # TODO: add cutlass_scaled_mm_azp support
         if _use_fused_rms_quant and input_quant_args is not None:
             assert len(input_quant_args) == 2
@@ -318,6 +353,23 @@ class CompressedTensorsW8A8Int8(CompressedTensorsLinearScheme):
             x_q, x_scale = silu_quant_args
         else:
             x_q, x_scale = per_token_quant_int8(x)
+
+        if (
+            os.getenv("SGLANG_QWEN4_INT8_LINEAR_GEMV", "0") == "1"
+            and self.w8a8_strategy == 3 and _use_kme_hipblaslt(x.device)
+            and self.strategy == QuantizationStrategy.CHANNEL and self.input_symmetric
+            and x.ndim == 2 and 0 < x.shape[0] <= 4 and x.dtype == torch.bfloat16
+            and x_q.is_contiguous() and x_q.dtype == torch.int8 and x_q.shape == x.shape
+            and layer.weight.ndim == 2 and layer.weight.dtype == torch.int8
+            and layer.weight.shape[0] == x.shape[1]
+            and layer.weight.stride() == (1, x.shape[1])
+            and 0 < x.shape[1] <= 4096 and 0 < layer.weight.shape[1] <= 65536
+            and layer.weight_scale.is_contiguous()
+            and layer.weight_scale.numel() == layer.weight.shape[1]
+            and (bias is None or (bias.is_contiguous() and bias.shape == (layer.weight.shape[1],)))
+        ):
+            from sglang.srt.layers.quantization.compressed_tensors.schemes.int8_linear_gemv import run
+            return run(x_q, layer.weight, x_scale, layer.weight_scale, x.dtype, bias)
 
         # return quant_ops.custom_scaled_mm(x_q, layer.weight, x_scale, layer.weight_scale, out_dtype=x.dtype, bias=bias)
 

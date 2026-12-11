@@ -63,6 +63,10 @@ class PyNcclCommunicator:
             self.rank = group.rank
             self.world_size = group.world_size
 
+        self.small_pci_ar = None
+        self.small_pci_ar_sizes = (2560,)
+        self._m2_ar_active = False
+        self._m2_ar_seen = set()
         self.group = group
 
         # if world_size == 1, no need to create communicator
@@ -135,6 +139,26 @@ class PyNcclCommunicator:
             warmup_stream.synchronize()
             del data
 
+        import os
+        self.small_pci_ar = None
+        if (
+            os.getenv("SGLANG_QWEN4_PCI_AR70", "0") == "1" and self.world_size == 4
+            and torch.cuda.get_device_properties(device).gcnArchName.split(":")[0] == "gfx928"
+        ):
+            if os.getenv("SGLANG_QWEN4_BATCH16", "0") == "1":
+                from sglang.srt.distributed.device_communicators.pci_ar_batch16 import PeerAllReduce
+                self.small_pci_ar_sizes = (2560,5120,10240)
+            else:
+                from sglang.srt.distributed.device_communicators.pci_ar70 import PeerAllReduce
+            ar_kwargs = {}
+            if os.getenv("SGLANG_QWEN4_M2_AR", "0") == "1" and os.getenv("SGLANG_QWEN4_BATCH16", "0") != "1":
+                self._m2_ar_active = True
+                self.small_pci_ar_sizes = (2560,5120)
+                ar_kwargs["calibration_sizes"] = (2560,5120,10240)
+            with torch.cuda.device(device):
+                self.small_pci_ar = PeerAllReduce(group,device,native_reduce=self.outplace_all_reduce,**ar_kwargs)
+            logger.info("gfx928 TP4 small-message PCIe all-reduce initialized")
+
         # by default it is disabled, e.g. in profiling models and prefill phase.
         # to use it, use under `with obj.change_state(enable=True)`, usually
         # when we are using CUDA graph.
@@ -155,6 +179,14 @@ class PyNcclCommunicator:
             f"but the input tensor is on {tensor.device}"
         )
         stream = self._resolve_stream()
+        if (self.small_pci_ar is not None and op == ReduceOp.SUM
+            and tensor.dtype == torch.bfloat16 and tensor.is_contiguous()
+            and tensor.numel() in self.small_pci_ar_sizes
+            and (not self._m2_ar_active or tensor.numel() != 5120 or
+                 (tensor.ndim >= 2 and tensor.shape[0] == 2 and tensor.data_ptr() % 256 == 0))):
+            with torch.cuda.stream(stream):
+                self.small_pci_ar.run(tensor,out=tensor)
+            return
         self.nccl.ncclAllReduce(
             buffer_type(tensor.data_ptr()),
             buffer_type(tensor.data_ptr()),
@@ -182,6 +214,14 @@ class PyNcclCommunicator:
             out_tensor = torch.empty_like(in_tensor)
 
         stream = self._resolve_stream()
+        if (self.small_pci_ar is not None and op == ReduceOp.SUM
+            and in_tensor.dtype == torch.bfloat16 and in_tensor.is_contiguous()
+            and out_tensor.is_contiguous()
+            and in_tensor.numel() in self.small_pci_ar_sizes
+            and (not self._m2_ar_active or in_tensor.numel() != 5120 or
+                 (in_tensor.ndim >= 2 and in_tensor.shape[0] == 2 and in_tensor.data_ptr() % 256 == 0))):
+            with torch.cuda.stream(stream):
+                return self.small_pci_ar.run(in_tensor,out=out_tensor)
         self.nccl.ncclAllReduce(
             buffer_type(in_tensor.data_ptr()),  # sendbuff
             buffer_type(out_tensor.data_ptr()),  # recvbuff - DIFFERENT pointer
