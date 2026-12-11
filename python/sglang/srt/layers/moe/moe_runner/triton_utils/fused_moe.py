@@ -943,6 +943,28 @@ def _prepare_fused_moe_run(
             and _qwen4_native_w1_integer_bound(w1)
         ):
             config = dict(config, BLOCK_SIZE_N=32, BLOCK_SIZE_K=1024)
+    if (
+        _is_hcu and get_bool_env_var("SGLANG_QWEN4_ROUND40", default="false")
+        and 4 < num_tokens <= 16 and use_int8_w8a8 and per_channel_quant
+        and block_shape is None and w1.shape == (512,320,2560) and w2.shape == (512,2560,160)
+        and topk_ids.shape == (num_tokens,10)
+        and config.get("BLOCK_SIZE_M") == 16 and config.get("BLOCK_SIZE_K") in (64,1024)
+        and config.get("GROUP_SIZE_M") == 1
+        and torch.cuda.get_device_properties(hidden_states.device).gcnArchName.split(":",1)[0] == "gfx928"
+        and _qwen4_native_w1_integer_bound(w1)
+    ):
+        _next_cfg = {16: [{'BLOCK_SIZE_M': 16, 'BLOCK_SIZE_N': 64, 'BLOCK_SIZE_K': 512, 'GROUP_SIZE_M': 1, 'num_warps': 4, 'num_stages': 2, 'waves_per_eu': 1}, {'BLOCK_SIZE_M': 16, 'BLOCK_SIZE_N': 128, 'BLOCK_SIZE_K': 256, 'GROUP_SIZE_M': 1, 'num_warps': 4, 'num_stages': 1, 'waves_per_eu': 1}], 8: [{'BLOCK_SIZE_M': 16, 'BLOCK_SIZE_N': 16, 'BLOCK_SIZE_K': 512, 'GROUP_SIZE_M': 1, 'num_warps': 4, 'num_stages': 3, 'waves_per_eu': 0}, {'BLOCK_SIZE_M': 16, 'BLOCK_SIZE_N': 128, 'BLOCK_SIZE_K': 256, 'GROUP_SIZE_M': 1, 'num_warps': 4, 'num_stages': 1}]}[8 if num_tokens <= 8 else 16]
+        config, down_config = (dict(c) for c in _next_cfg)
+    if (
+        _is_hcu and 16 < num_tokens <= 8192 and use_int8_w8a8 and per_channel_quant
+        and block_shape is None and w1.shape == (512,320,2560) and w2.shape == (512,2560,160)
+        and topk_ids.shape == (num_tokens,10)
+        and torch.cuda.get_device_properties(hidden_states.device).gcnArchName.split(":",1)[0] == "gfx928"
+        and _qwen4_native_w1_integer_bound(w1)
+    ):
+        _prefill_cfg = {128: [{'BLOCK_SIZE_M': 32, 'BLOCK_SIZE_N': 64, 'BLOCK_SIZE_K': 512, 'GROUP_SIZE_M': 1, 'num_warps': 4, 'num_stages': 2}, {'BLOCK_SIZE_M': 32, 'BLOCK_SIZE_N': 128, 'BLOCK_SIZE_K': 256, 'GROUP_SIZE_M': 1, 'num_warps': 4, 'num_stages': 1}], 512: [{'BLOCK_SIZE_M': 32, 'BLOCK_SIZE_N': 128, 'BLOCK_SIZE_K': 256, 'GROUP_SIZE_M': 1, 'num_warps': 4, 'num_stages': 2}, {'BLOCK_SIZE_M': 32, 'BLOCK_SIZE_N': 128, 'BLOCK_SIZE_K': 256, 'GROUP_SIZE_M': 1, 'num_warps': 4, 'num_stages': 1}], 2048: [{'BLOCK_SIZE_M': 64, 'BLOCK_SIZE_N': 64, 'BLOCK_SIZE_K': 512, 'GROUP_SIZE_M': 1, 'num_warps': 4, 'num_stages': 2}, {'BLOCK_SIZE_M': 64, 'BLOCK_SIZE_N': 128, 'BLOCK_SIZE_K': 256, 'GROUP_SIZE_M': 1, 'num_warps': 4, 'num_stages': 1}], 8192: [{'BLOCK_SIZE_M': 64, 'BLOCK_SIZE_N': 64, 'BLOCK_SIZE_K': 512, 'GROUP_SIZE_M': 1, 'num_warps': 4, 'num_stages': 1}, {'BLOCK_SIZE_M': 64, 'BLOCK_SIZE_N': 128, 'BLOCK_SIZE_K': 256, 'GROUP_SIZE_M': 1, 'num_warps': 4, 'num_stages': 1}]}[next(b for b in (128,512,2048,8192) if b >= num_tokens)]
+        if _prefill_cfg is not None:
+            config, down_config = (dict(c) for c in _prefill_cfg)
     down_moe_use_tma = (
         _down_moe_use_tma()
         and down_config is not None

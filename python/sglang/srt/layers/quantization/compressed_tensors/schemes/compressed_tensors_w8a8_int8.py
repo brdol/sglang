@@ -311,6 +311,38 @@ class CompressedTensorsW8A8Int8(CompressedTensorsLinearScheme):
         silu_quant_args: Optional[list[torch.Tensor]] = None,
     ) -> torch.Tensor:
         if (
+            os.getenv("SGLANG_QWEN4_ROUND40", "0") == "1"
+            and x.ndim == 2 and 0 < x.shape[0] <= 8 and x.dtype == torch.bfloat16
+            and x.is_contiguous() and self.w8a8_strategy == 3
+            and self.strategy == QuantizationStrategy.CHANNEL and self.input_symmetric
+            and not self.is_static_input_scheme and input_quant_args is None and silu_quant_args is None
+            and layer.weight.ndim == 2 and layer.weight.dtype == torch.int8
+            and layer.weight.shape[0] == x.shape[1] and layer.weight.stride() == (1,x.shape[1])
+            and layer.weight_scale.is_contiguous() and layer.weight_scale.numel() == layer.weight.shape[1]
+            and bias is None and _use_kme_hipblaslt(x.device)
+        ):
+            params = {(2, 320, 2560): {'bn': 4, 'warps': 4}, (2, 2560, 160): {'bn': 64, 'warps': 4}, (2, 2560, 320): {'bn': 32, 'warps': 4}, (2, 2560, 2560): {'bn': 16, 'warps': 4}, (4, 320, 2560): {'bn': 8, 'warps': 4}, (4, 512, 2560): {'bn': 8, 'warps': 4}, (4, 1536, 2560): {'bn': 8, 'warps': 4}, (4, 2560, 160): {'bn': 64, 'warps': 4}, (4, 2560, 320): {'bn': 64, 'warps': 4}, (4, 2560, 3072): {'bn': 16, 'warps': 4}, (8, 320, 2560): {'bn': 8, 'warps': 4}, (8, 512, 2560): {'bn': 8, 'warps': 4}, (8, 2560, 160): {'bn': 64, 'warps': 4}, (3, 320, 2560): {'bn': 8, 'warps': 4}, (3, 512, 2560): {'bn': 8, 'warps': 4}, (3, 1536, 2560): {'bn': 8, 'warps': 4}, (3, 2560, 160): {'bn': 32, 'warps': 4}, (3, 2560, 320): {'bn': 32, 'warps': 4}, (3, 2560, 640): {'bn': 32, 'warps': 4}, (3, 2560, 2560): {'bn': 32, 'warps': 4}, (3, 2560, 3072): {'bn': 32, 'warps': 4}, (5, 320, 2560): {'bn': 8, 'warps': 4}, (5, 512, 2560): {'bn': 8, 'warps': 4}, (5, 1536, 2560): {'bn': 8, 'warps': 4}, (5, 2560, 160): {'bn': 32, 'warps': 4}, (5, 2560, 320): {'bn': 32, 'warps': 4}, (6, 320, 2560): {'bn': 8, 'warps': 4}, (6, 512, 2560): {'bn': 8, 'warps': 4}, (6, 2560, 160): {'bn': 32, 'warps': 4}, (6, 2560, 320): {'bn': 32, 'warps': 4}, (7, 320, 2560): {'bn': 8, 'warps': 4}, (7, 512, 2560): {'bn': 8, 'warps': 4}, (7, 2560, 160): {'bn': 32, 'warps': 4}, (7, 2560, 320): {'bn': 32, 'warps': 4}}.get((x.shape[0],layer.weight.shape[1],x.shape[1]))
+            if params is not None:
+                from sglang.srt.layers.quantization.compressed_tensors.schemes.int8_round40_dot4 import run
+                return run(x,layer.weight,layer.weight_scale,**params)
+
+        if (
+            os.getenv("SGLANG_QWEN4_ROUND40", "0") == "1"
+            and x.ndim == 2 and 1 < x.shape[0] <= 16 and x.dtype == torch.bfloat16
+            and x.is_contiguous() and self.w8a8_strategy == 3
+            and self.strategy == QuantizationStrategy.CHANNEL and self.input_symmetric
+            and not self.is_static_input_scheme and input_quant_args is None and silu_quant_args is None
+            and layer.weight.ndim == 2 and layer.weight.dtype == torch.int8
+            and layer.weight.shape[0] == x.shape[1] and layer.weight.stride() == (1,x.shape[1])
+            and layer.weight_scale.is_contiguous() and layer.weight_scale.numel() == layer.weight.shape[1]
+            and bias is None and _use_kme_hipblaslt(x.device)
+        ):
+            params = {(2, 4096, 2560): {'bn': 16, 'bk': 256, 'warps': 4}, (4, 2048, 2560): {'bn': 16, 'bk': 256, 'warps': 4}, (4, 3072, 2560): {'bn': 16, 'bk': 256, 'warps': 4}, (4, 3584, 2560): {'bn': 16, 'bk': 256, 'warps': 4}, (4, 4096, 2560): {'bn': 16, 'bk': 256, 'warps': 4}, (4, 2560, 1536): {'bn': 16, 'bk': 256, 'warps': 4}, (4, 2560, 2560): {'bn': 16, 'bk': 256, 'warps': 4}, (8, 1536, 2560): {'bn': 16, 'bk': 256, 'warps': 4}, (8, 2048, 2560): {'bn': 16, 'bk': 256, 'warps': 4}, (8, 3072, 2560): {'bn': 16, 'bk': 256, 'warps': 4}, (8, 3584, 2560): {'bn': 16, 'bk': 256, 'warps': 4}, (8, 4096, 2560): {'bn': 16, 'bk': 256, 'warps': 4}, (8, 2560, 320): {'bn': 16, 'bk': 256, 'warps': 4}, (8, 2560, 640): {'bn': 16, 'bk': 128, 'warps': 4}, (8, 2560, 1536): {'bn': 16, 'bk': 256, 'warps': 4}, (8, 2560, 2560): {'bn': 16, 'bk': 256, 'warps': 4}, (8, 2560, 3072): {'bn': 16, 'bk': 256, 'warps': 4}, (3, 3072, 2560): {'bn': 16, 'bk': 256, 'warps': 4}, (3, 3584, 2560): {'bn': 16, 'bk': 256, 'warps': 4}, (3, 4096, 2560): {'bn': 16, 'bk': 256, 'warps': 4}, (5, 2048, 2560): {'bn': 16, 'bk': 256, 'warps': 4}, (5, 3072, 2560): {'bn': 16, 'bk': 256, 'warps': 4}, (5, 3584, 2560): {'bn': 16, 'bk': 256, 'warps': 4}, (5, 4096, 2560): {'bn': 16, 'bk': 256, 'warps': 4}, (5, 2560, 1536): {'bn': 16, 'bk': 256, 'warps': 4}, (5, 2560, 2560): {'bn': 16, 'bk': 256, 'warps': 4}, (5, 2560, 3072): {'bn': 16, 'bk': 256, 'warps': 4}, (6, 1536, 2560): {'bn': 16, 'bk': 256, 'warps': 4}, (6, 2048, 2560): {'bn': 16, 'bk': 256, 'warps': 4}, (6, 3072, 2560): {'bn': 16, 'bk': 256, 'warps': 4}, (6, 3584, 2560): {'bn': 16, 'bk': 256, 'warps': 4}, (6, 4096, 2560): {'bn': 16, 'bk': 256, 'warps': 4}, (6, 2560, 640): {'bn': 16, 'bk': 256, 'warps': 4}, (6, 2560, 1536): {'bn': 16, 'bk': 256, 'warps': 4}, (6, 2560, 2560): {'bn': 16, 'bk': 256, 'warps': 4}, (6, 2560, 3072): {'bn': 16, 'bk': 256, 'warps': 4}, (7, 1536, 2560): {'bn': 16, 'bk': 256, 'warps': 4}, (7, 2048, 2560): {'bn': 16, 'bk': 256, 'warps': 4}, (7, 3072, 2560): {'bn': 16, 'bk': 256, 'warps': 4}, (7, 3584, 2560): {'bn': 16, 'bk': 256, 'warps': 4}, (7, 4096, 2560): {'bn': 16, 'bk': 256, 'warps': 4}, (7, 2560, 640): {'bn': 16, 'bk': 256, 'warps': 4}, (7, 2560, 1536): {'bn': 16, 'bk': 256, 'warps': 4}, (7, 2560, 2560): {'bn': 16, 'bk': 256, 'warps': 4}, (7, 2560, 3072): {'bn': 16, 'bk': 256, 'warps': 4}}.get((x.shape[0],layer.weight.shape[1],x.shape[1]))
+            if params is not None:
+                from sglang.srt.layers.quantization.compressed_tensors.schemes.int8_round40 import run
+                return run(x,layer.weight,layer.weight_scale,**params)
+
+        if (
             os.getenv("SGLANG_QWEN4_BATCH16", "0") == "1"
             and x.ndim == 2 and 1 < x.shape[0] <= 8 and x.dtype == torch.bfloat16
             and x.is_contiguous() and self.w8a8_strategy == 3

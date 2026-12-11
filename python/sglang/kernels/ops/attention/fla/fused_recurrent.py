@@ -423,6 +423,13 @@ def fused_recurrent_gated_delta_rule_packed_decode(
             out=out,
             ssm_state_indices=ssm_state_indices,
             use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+            kernel_cfg=(
+                {1: {'BV': 8, 'num_warps': 1, 'num_stages': 1}, 2: {'BV': 8, 'num_warps': 1, 'num_stages': 1}, 3: {'BV': 8, 'num_warps': 1, 'num_stages': 1}, 4: {'BV': 16, 'num_warps': 1, 'num_stages': 1}, 5: {'BV': 16, 'num_warps': 1, 'num_stages': 1}, 6: {'BV': 8, 'num_warps': 1, 'num_stages': 1}, 7: {'BV': 8, 'num_warps': 1, 'num_stages': 1}, 8: {'BV': 16, 'num_warps': 1, 'num_stages': 1}, 9: {'BV': 16, 'num_warps': 1, 'num_stages': 1}, 10: {'BV': 8, 'num_warps': 1, 'num_stages': 1}, 11: {'BV': 8, 'num_warps': 1, 'num_stages': 1}, 12: {'BV': 8, 'num_warps': 1, 'num_stages': 1}, 13: {'BV': 4, 'num_warps': 1, 'num_stages': 1}, 14: {'BV': 4, 'num_warps': 1, 'num_stages': 1}, 15: {'BV': 8, 'num_warps': 1, 'num_stages': 1}, 16: {'BV': 8, 'num_warps': 1, 'num_stages': 1}}[B]
+                if get_bool_env_var("SGLANG_QWEN4_ROUND40", default="false")
+                and 1 <= B <= 16 and H==4 and HV==12 and K==128 and V==128
+                and torch.cuda.get_device_properties(mixed_qkv.device).gcnArchName.split(":",1)[0]=="gfx928"
+                else None
+            ),
         )
     return out, initial_state
 

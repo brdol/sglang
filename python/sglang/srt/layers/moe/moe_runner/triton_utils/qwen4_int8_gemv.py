@@ -51,6 +51,9 @@ def _down(X,W,S,XS,IDS,WEIGHTS,Y,K:tl.constexpr,N:tl.constexpr,TOPK:tl.constexpr
 
 
 def run(x,w1,w2,s1,s2,weights,ids,inplace=True,bn=16,bc=8,bk=512):
+    if 3 <= x.shape[0] <= 4 and os.getenv("SGLANG_QWEN4_ROUND40", "0") == "1":
+        from sglang.srt.layers.moe.moe_runner.triton_utils.qwen4_moe_round40 import run as tuned_run
+        return tuned_run(x,w1,w2,s1,s2,weights,ids,inplace=inplace,mode="fused",bn=32,bk=256,gw=4,bc=16,dw=8,pack=False,explicit=True)
     if (
         os.getenv("SGLANG_QWEN4_M2_MOE", "0") == "1"
         and x.shape == (2,2560) and w1.shape == (512,320,2560)

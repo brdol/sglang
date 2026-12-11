@@ -768,6 +768,7 @@ class Envs:
     MOONCAKE_PROTOCOL = EnvStr("rdma")
     MOONCAKE_DEVICE = EnvStr("")
     MOONCAKE_MASTER_METRICS_PORT = EnvInt(9003)
+    MOONCAKE_CLIENT_METRICS_PORT_BASE = EnvInt(9301)
     MOONCAKE_CHECK_SERVER = EnvBool(False)
     MOONCAKE_STANDALONE_STORAGE = EnvBool(False)
     MOONCAKE_ENABLE_SSD_OFFLOAD = EnvBool(False)
@@ -1597,8 +1598,6 @@ class Envs:
     # Optional legacy fixed GiB budget; unset retains the fraction policy.
     SGLANG_NSA_MQA_LOGITS_MEMORY_BUDGET_GB = EnvFloat(None)
     SGLANG_DSA_MQA_LOGITS_FREE_MEM_FRACTION = EnvFloat(0.2)
-    # Opt-in eager INT8 paged MQA Q-row chunks; unset preserves the V4 path.
-    SGLANG_DSV4_PAGED_MQA_LOGITS_FREE_MEM_FRACTION = EnvFloat(None)
     # Paired gfx938 LightOp sparse Page-MQA and mask-aware paged TopK.
     SGLANG_DSA_HCU_LIGHTOP_MASK_TOPK = EnvBoolWithAlias(
         False, deprecated_name="SGLANG_USE_LIGHTOP_MASK_TOPK"

@@ -315,6 +315,13 @@ class GatedResidual(HyperConnectionBase):
             and hyper_input_normed.dtype == block_output.dtype
             and self.block_inject_weight.weight.dtype == block_output.dtype
         ):
+            if (self._split_combine_ok and 1 <= block_output.shape[0] <= 16
+                and self.hc_count == 4 and self.hidden_size == 2560
+                and block_output.dtype == torch.bfloat16
+                and torch.cuda.get_device_properties(block_output.device).gcnArchName.split(":",1)[0] == "gfx928"):
+                from sglang.srt.layers.hc_fused_roundnext import run as hc_next
+                return hc_next(block_output, hyper_input, hyper_input_normed,
+                    self.block_inject_weight.weight.data, slices={1: 2, 2: 2, 3: 2, 4: 2, 5: 2, 6: 2, 7: 2, 8: 2, 9: 2, 10: 2, 11: 2, 12: 2, 13: 2, 14: 2, 15: 2, 16: 1}[block_output.shape[0]])
             if self._split_combine_ok and block_output.shape[0] <= 32:
                 from sglang.kernels.ops.elementwise.hc_combine import (
                     hc_combine_split,
