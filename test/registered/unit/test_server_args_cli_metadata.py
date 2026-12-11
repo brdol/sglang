@@ -179,6 +179,30 @@ class TestServerArgsMigratedCliMetadata(CustomTestCase):
         self.assertEqual(server_args.mooncake_page_wise_load_threshold, 24)
         self.assertEqual(server_args.mooncake_page_wise_load_batch_size, 64)
 
+    def test_external_linker_config_reaches_memory_namespace(self):
+        from sglang.srt.arg_groups.arg_utils import namespace_of
+
+        config = '{"memory_replica_num":0,"dfs_replica_num":1,"extra_backend_tag":"qwen38-dfs-only"}'
+        args = self.parser.parse_args(
+            [
+                "--model",
+                "dummy",
+                "--enable-unified-cache-external-linker",
+                "--unified-cache-external-linker-config",
+                config,
+            ]
+        )
+        server_args = ServerArgs.from_cli_args(args)
+        self.assertEqual(server_args.unified_cache_external_linker_config, config)
+        self.assertEqual(
+            namespace_of(ServerArgs)["unified_cache_external_linker_config"], "memory"
+        )
+        server_args._handle_hicache()
+
+        server_args.enable_unified_cache_external_linker = False
+        with self.assertRaisesRegex(ValueError, "requires.*external-linker"):
+            server_args._handle_hicache()
+
 
 if __name__ == "__main__":
     unittest.main()

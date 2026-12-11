@@ -258,7 +258,7 @@ class UMBPDirectLinker(UnifiedCacheLinker):
                 f"UMBP pool mappings contain out-of-range logical layers: {invalid_layers}."
             )
         extra_config = _parse_storage_extra_config(
-            get_memory().hicache_storage_backend_extra_config
+            get_memory().unified_cache_external_linker_config
         )
         extra_config = dict(extra_config)
         standalone_requested = bool(
@@ -560,6 +560,9 @@ class UMBPDirectLinker(UnifiedCacheLinker):
     def num_completed_loads(self) -> int:
         # The tree agrees on the drain count across ranks before calling pop.
         return self._completed_loads.qsize()
+
+    def wait_for_pending_loads(self) -> None:
+        self._load_queue.join()
 
     def pop_completed_load(self) -> tuple[list[str], bool]:
         return self._completed_loads.get_nowait()

@@ -3,11 +3,13 @@
 # Modified by Hygon Information Technology Co., Ltd., 2026.
 
 import ctypes
+import ipaddress
 import json
 import logging
 import os
 import time
 import uuid
+import weakref
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, List, Optional, Tuple
@@ -27,18 +29,31 @@ from sglang.srt.mem_cache.hicache_storage import (
 )
 from sglang.srt.mem_cache.pool_host import HostKVCache, HostTensorAllocator
 from sglang.srt.mem_cache.pool_host.mla import MLATokenToKVPoolHost
-from sglang.srt.observability.metrics_collector import StorageMetrics
-
-DEFAULT_LOCAL_BUFFER_SIZE = int(
-    __import__("os").environ.get(
-        "SGLANG_MOONCAKE_LOCAL_BUFFER_SIZE",
-        16 * 1024 * 1024
-    )
+from sglang.srt.mem_cache.storage.mooncake_store.compat import (
+    setup_store,
+    supports_feature,
 )
+from sglang.srt.observability.metrics_collector import StorageMetrics
+from sglang.srt.runtime_context import get_server_args
+from sglang.srt.utils.network import NetworkAddress, get_local_ip_auto
+
+DEFAULT_LOCAL_BUFFER_SIZE = 16 * 1024 * 1024
 SETUP_TIMEOUT = 600  # 10min
+DFS_BATCH_PUT_TIMEOUT = -1606
+DFS_BATCH_GET_TIMEOUT = -1607
+DFS_BATCH_GET_ADMISSION_TIMEOUT = -1608
 DEFAULT_TENANT_ID = "default"
 
 logger = logging.getLogger(__name__)
+
+
+def _local_buffer_size() -> int:
+    value = int(
+        os.environ.get("SGLANG_MOONCAKE_LOCAL_BUFFER_SIZE", DEFAULT_LOCAL_BUFFER_SIZE)
+    )
+    if value < 0:
+        raise ValueError("SGLANG_MOONCAKE_LOCAL_BUFFER_SIZE must be nonnegative.")
+    return value
 
 
 class MooncakeHostTensorAllocator(HostTensorAllocator):
@@ -99,25 +114,28 @@ def _normalize_tenant_id(value) -> str:
     return tenant_id if tenant_id else DEFAULT_TENANT_ID
 
 
-def _get_mooncake_client_http_port(dp_rank: Optional[int] = None) -> int:
-    """Return a metrics port unique to this physical scheduler process."""
-    base_port = envs.MOONCAKE_CLIENT_METRICS_PORT_BASE.get()
-    if torch.distributed.is_available() and torch.distributed.is_initialized():
-        global_rank = torch.distributed.get_rank()
-        if dp_rank is not None:
-            global_rank += dp_rank * torch.distributed.get_world_size()
-        return base_port + global_rank
-    return base_port
+def _get_service_endpoint(server_args) -> str:
+    """Use existing serving/network settings for both direct and HiCache stores."""
+    host = (
+        NetworkAddress.parse(server_args.dist_init_addr).host
+        if server_args.nnodes > 1
+        else server_args.host or "0.0.0.0"
+    )
+    address = ipaddress.ip_address(NetworkAddress.resolve_host(host))
+    if address.is_unspecified:
+        address = ipaddress.ip_address(get_local_ip_auto())
+    port = int(server_args.port)
+    if address.is_unspecified or not 1 <= port <= 65535:
+        raise ValueError("Cannot resolve a concrete SGLang service IP:business-port")
+    return NetworkAddress(str(address), port).to_host_port_str()
 
 
-def _get_mooncake_client_http_setup_kwargs(
-    enable_client_http_server: bool, dp_rank: Optional[int] = None
-) -> dict[str, Any]:
+def _get_mooncake_client_http_setup_kwargs(enable_client_http_server: bool) -> dict[str, Any]:
     if not enable_client_http_server:
         return {}
     return {
         "enable_client_http_server": True,
-        "client_http_port": _get_mooncake_client_http_port(dp_rank),
+        "client_http_port": 0,
     }
 
 
@@ -417,8 +435,12 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
         storage_config: HiCacheStorageConfig = None,
         mem_pool: HostKVCache = None,
         enable_client_http_server: Optional[bool] = None,
+        enable_dfs_prefetch: Optional[bool] = None,
+        dfs_health_config: Optional[dict[str, int]] = None,
     ):
         MooncakeBaseStore.__init__(self)
+        self._dfs_health_manager = None
+        self._client_metrics_reporter = None
         MooncakeDistributedStore = self._import_mooncake_store()
         self._replicate_config_cls, self._supports_group_ids = (
             self._import_mooncake_group_semantics()
@@ -432,6 +454,38 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
                 if storage_config
                 else None
             )
+            self.write_replica_config = {
+                native: extra_config[option]
+                for option, native in (
+                    ("memory_replica_num", "replica_num"),
+                    ("dfs_replica_num", "dfs_replica_num"),
+                )
+                if extra_config and option in extra_config
+            }
+            if any(
+                type(value) is not int or value < 0
+                for value in self.write_replica_config.values()
+            ):
+                raise ValueError(
+                    "Mooncake replica counts must be nonnegative integers."
+                )
+            if self.write_replica_config:
+                if self._replicate_config_cls is None:
+                    raise ValueError(
+                        "Explicit replica counts require Mooncake ReplicateConfig."
+                    )
+                probe = self._replicate_config_cls()
+                for name, value in self.write_replica_config.items():
+                    setattr(probe, name, value)
+                if (
+                    probe.replica_num
+                    + probe.dfs_replica_num
+                    + getattr(probe, "nof_replica_num", 0)
+                    == 0
+                ):
+                    raise ValueError("Mooncake writes require at least one replica.")
+            if dfs_health_config is None and extra_config:
+                dfs_health_config = extra_config.get("_mooncake_dfs_health_config")
             if enable_client_http_server is None:
                 enable_client_http_server = bool(
                     getattr(storage_config, "enable_storage_metrics", False)
@@ -507,7 +561,7 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
                 required_bytes = self._standalone_required_bytes(mem_pool)
                 ret_code = self.store.setup_dummy(
                     required_bytes,
-                    DEFAULT_LOCAL_BUFFER_SIZE,  # Zero copy interface does not need local buffer
+                    _local_buffer_size(),
                     self.config.client_server_address,
                 )
             else:
@@ -545,8 +599,10 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
 
                 setup_kwargs = _get_mooncake_client_http_setup_kwargs(
                     enable_client_http_server,
-                    getattr(storage_config, "dp_rank", None),
                 )
+                if enable_dfs_prefetch is False:
+                    # Override the arena environment for this client only.
+                    setup_kwargs["enable_dfs_prefetch"] = False
                 if self.config.enable_ssd_offload:
                     setup_kwargs["enable_ssd_offload"] = True
                 if self.config.ssd_offload_path is not None:
@@ -554,51 +610,116 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
                 if self.config.tenant_id != DEFAULT_TENANT_ID:
                     setup_kwargs["tenant_id"] = self.config.tenant_id
 
-                while True:
-                    try:
-                        ret_code = self.store.setup(
-                            client_hostname,
-                            self.config.metadata_server,
-                            per_rank_global_segment_size,
-                            DEFAULT_LOCAL_BUFFER_SIZE,  # Zero copy interface does not need local buffer
-                            self.config.protocol,
-                            device_name,
-                            self.config.master_server_address,
-                            transfer_engine,
-                            **setup_kwargs,
-                        )
-                        break
-                    except TypeError as e:
-                        unsupported_kwargs = [
-                            key for key in list(setup_kwargs) if key in str(e)
-                        ]
-                        if not unsupported_kwargs:
-                            raise
-                        if "tenant_id" in unsupported_kwargs:
-                            raise RuntimeError(
-                                "The installed Mooncake version does not support "
-                                "tenant_id in MooncakeDistributedStore.setup(). "
-                                "Please upgrade Mooncake to use non-default "
-                                "Mooncake tenants with SGLang."
-                            ) from e
-                        logger.warning(
-                            "The installed Mooncake version does not support the "
-                            f"{', '.join(unsupported_kwargs)} parameter(s) in setup(). "
-                            f"Retrying without {', '.join(unsupported_kwargs)}. "
-                            "Please upgrade Mooncake to enable SSD offload support."
-                        )
-                        for key in unsupported_kwargs:
-                            setup_kwargs.pop(key, None)
+                ret_code = setup_store(
+                    self.store,
+                    (
+                        client_hostname,
+                        self.config.metadata_server,
+                        per_rank_global_segment_size,
+                        _local_buffer_size(),
+                        self.config.protocol,
+                        device_name,
+                        self.config.master_server_address,
+                        transfer_engine,
+                    ),
+                    setup_kwargs,
+                )
             if ret_code:
                 raise RuntimeError(
                     f"Failed to setup Mooncake store, error code: {ret_code}"
                 )
+            try:
+                service_endpoint = _get_service_endpoint(get_server_args())
+            except (TypeError, ValueError) as exc:
+                # Standalone storage users may not have a serving runtime.
+                # Identity discovery must not prevent cache I/O.
+                logger.warning(
+                    "Cannot identify SGLang service for Mooncake metrics: %s", exc
+                )
+                service_endpoint = None
+            if service_endpoint is not None:
+                set_service_endpoint = getattr(self.store, "set_service_endpoint", None)
+                if not callable(set_service_endpoint):
+                    logger.warning(
+                        "Mooncake Master service metrics are disabled: rebuild/install "
+                        "Mooncake with set_service_endpoint support."
+                    )
+                elif set_service_endpoint(service_endpoint) != 0:
+                    logger.warning(
+                        "Failed to register Mooncake Master service metrics for %s; "
+                        "continuing cache initialization. A shared client daemon "
+                        "retains its original endpoint; use separate daemons per "
+                        "service for correct metric attribution.",
+                        service_endpoint,
+                    )
+                else:
+                    logger.info(
+                        "Mooncake Master service metrics endpoint: %s", service_endpoint
+                    )
+                if enable_client_http_server and not self.config.standalone_storage:
+                    from sglang.srt.observability.mooncake_client_metrics import (
+                        start_client_metrics_reporter,
+                    )
+
+                    rank = (
+                        torch.distributed.get_rank()
+                        if torch.distributed.is_initialized()
+                        else 0
+                    )
+                    self._client_metrics_reporter = start_client_metrics_reporter(
+                        self.store, get_server_args(), service_endpoint, rank
+                    )
+                    if self._client_metrics_reporter is not None:
+                        weakref.finalize(self, self._client_metrics_reporter.close)
             logger.info("Mooncake store setup successfully.")
+
+            distributed_dfs = (
+                os.environ.get("MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR")
+                == "distributed_storage_backend"
+            )
+            if distributed_dfs and not supports_feature(self.store, "dfs_health"):
+                logger.warning(
+                    "Mooncake package lacks DFS health/policy APIs; preserving its "
+                    "legacy DFS behavior without SGLang health-based failover."
+                )
+            elif distributed_dfs:
+                from sglang.srt.mem_cache.storage.mooncake_store.dfs_health import (
+                    MooncakeDfsHealthManager,
+                )
+
+                # Constructor installs fail-closed read/write policy before
+                # warmup. No setup parameter is used for the initial policy.
+                coordinate_health_policy = (
+                    storage_config is not None
+                    and torch.distributed.is_available()
+                    and torch.distributed.is_initialized()
+                    and (
+                        getattr(storage_config, "tp_size", 1) > 1
+                        or getattr(storage_config, "attn_cp_size", 1) > 1
+                        or getattr(storage_config, "pp_size", 1) > 1
+                    )
+                )
+                self._dfs_health_manager = MooncakeDfsHealthManager(
+                    self.store,
+                    dfs_health_config,
+                    defer_policy_application=coordinate_health_policy,
+                )
 
             self.local_rank = (
                 storage_config.tp_rank if storage_config is not None else 0
             )
-            self.warmup()
+            warmup_config = self._write_config()
+            dfs_only = (
+                warmup_config is not None
+                and warmup_config.replica_num == 0
+                and getattr(warmup_config, "nof_replica_num", 0) == 0
+                and warmup_config.dfs_replica_num > 0
+            )
+            if dfs_only and self._dfs_health_manager is not None:
+                with self._dfs_health_manager.dfs_only_warmup_policy(SETUP_TIMEOUT):
+                    self.warmup()
+            else:
+                self.warmup()
             logger.info("Mooncake store warmup successfully.")
 
             self.enable_storage_metrics = False
@@ -648,6 +769,9 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
             self.backup_pgs = []
             self.prefetch_bandwidth = []
             self.backup_bandwidth = []
+
+            if self._dfs_health_manager is not None:
+                self._dfs_health_manager.start()
 
         except ValueError as e:
             logger.error("Configuration loading failed: %s", e)
@@ -707,9 +831,14 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
         # Retry logic to handle Transfer Engine startup race condition
         max_retries = 10
         retry_delay = 1.0  # seconds
+        config = self._write_config()
 
         for attempt in range(max_retries):
-            ret = self.store.put(warmup_key, warmup_value)
+            ret = (
+                self.store.put(warmup_key, warmup_value, config)
+                if config is not None
+                else self.store.put(warmup_key, warmup_value)
+            )
             if ret == 0:
                 break
             logger.warning(
@@ -723,8 +852,23 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
                 "Transfer Engine might not be ready"
             )
 
-        assert self.store.is_exist(warmup_key) == 1
-        assert self.store.get(warmup_key) == warmup_value
+        # DFS writes can return before their replica is published.
+        for _ in range(max_retries):
+            if self.store.is_exist(warmup_key) == 1:
+                if self.store.get(warmup_key) != warmup_value:
+                    raise RuntimeError("Mooncake warmup read returned incorrect data.")
+                return
+            time.sleep(retry_delay)
+        raise RuntimeError("Mooncake warmup object did not become readable.")
+
+    def _write_config(self):
+        policy = getattr(self, "write_replica_config", {})
+        if not policy:
+            return None
+        config = self._replicate_config_cls()
+        for name, value in policy.items():
+            setattr(config, name, value)
+        return config
 
     def register_mem_pool_host(self, mem_pool_host: HostKVCache):
         super().register_mem_pool_host(mem_pool_host)
@@ -1472,7 +1616,21 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
     def close(self):
         # MooncakeDistributedStore will automatically call the destructor, so
         # it is unnecessary to close it manually.
-        pass
+        if self._client_metrics_reporter is not None:
+            self._client_metrics_reporter.close()
+            self._client_metrics_reporter = None
+        if self._dfs_health_manager is not None:
+            self._dfs_health_manager.close()
+            self._dfs_health_manager = None
+
+    def get_local_dfs_health_policy(self) -> tuple[bool, bool] | None:
+        if self._dfs_health_manager is None:
+            return None
+        return self._dfs_health_manager.local_policy()
+
+    def apply_dfs_health_policy(self, allow_read: bool, allow_write: bool) -> None:
+        if self._dfs_health_manager is not None:
+            self._dfs_health_manager.apply_effective_policy(allow_read, allow_write)
 
     def clear(self) -> None:
         self.store.remove_all()
@@ -1484,39 +1642,54 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
         buffer_sizes: List[Any],
         group_ids: Optional[List[str]] = None,
     ) -> List[int]:
-        config = None
+        config = self._write_config()
         if self._can_use_group_semantics() and group_ids is not None:
             if len(group_ids) != len(key_strs):
                 raise ValueError(
                     "Mooncake group_ids length must match key_strs length: "
                     f"{len(group_ids)} != {len(key_strs)}"
                 )
-            config = self._replicate_config_cls()
+            config = config or self._replicate_config_cls()
             config.group_ids = group_ids
 
         if self._uses_multi_buffer(buffer_ptrs):
             if config is not None:
-                return self.store.batch_put_from_multi_buffers(
+                results = self.store.batch_put_from_multi_buffers(
                     key_strs, buffer_ptrs, buffer_sizes, config
                 )
-            return self.store.batch_put_from_multi_buffers(
-                key_strs, buffer_ptrs, buffer_sizes
-            )
+            else:
+                results = self.store.batch_put_from_multi_buffers(
+                    key_strs, buffer_ptrs, buffer_sizes
+                )
         elif config is not None:
-            return self.store.batch_put_from(
+            results = self.store.batch_put_from(
                 key_strs, buffer_ptrs, buffer_sizes, config
             )
         else:
-            return self.store.batch_put_from(key_strs, buffer_ptrs, buffer_sizes)
+            results = self.store.batch_put_from(key_strs, buffer_ptrs, buffer_sizes)
+        if any(int(result) == DFS_BATCH_PUT_TIMEOUT for result in results):
+            self._report_dfs_operation_timeout("write", DFS_BATCH_PUT_TIMEOUT)
+        return results
 
     def _get_batch_zero_copy_impl(
         self, key_strs: List[str], buffer_ptrs: List[Any], buffer_sizes: List[Any]
     ) -> List[int]:
         if self._uses_multi_buffer(buffer_ptrs):
-            return self.store.batch_get_into_multi_buffers(
+            results = self.store.batch_get_into_multi_buffers(
                 key_strs, buffer_ptrs, buffer_sizes
             )
-        return self.store.batch_get_into(key_strs, buffer_ptrs, buffer_sizes)
+        else:
+            results = self.store.batch_get_into(key_strs, buffer_ptrs, buffer_sizes)
+        # -1608 is local BatchGet admission backpressure and must not disable
+        # DFS reads. Only -1607 means admitted DFS I/O exceeded its deadline.
+        if any(int(result) == DFS_BATCH_GET_TIMEOUT for result in results):
+            self._report_dfs_operation_timeout("read", DFS_BATCH_GET_TIMEOUT)
+        return results
+
+    def _report_dfs_operation_timeout(self, capability: str, error: int) -> None:
+        manager = self._dfs_health_manager
+        if manager is not None:
+            manager.report_operation_timeout(capability, error)
 
     def _batch_exist(self, key_strs: List[str]) -> List[int]:
         return self.store.batch_is_exist(key_strs)

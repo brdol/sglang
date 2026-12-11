@@ -1339,6 +1339,13 @@ class _MambaStrategy(StackStrategy):
             ComponentType.MAMBA,
         }
 
+    def build_direct_linker_pool_group(self, *, kvcache, params, page_size):
+        from sglang.srt.mem_cache.hybrid_cache.linker_pool_assembler import (
+            _build_mamba_device_pool_group,
+        )
+
+        return _build_mamba_device_pool_group(kvcache, params, page_size)
+
     def build(
         self,
         *,
@@ -1542,6 +1549,10 @@ class _DsaStrategy(StackStrategy):
             _build_dsa_device_pool_group,
         )
 
+        if getattr(kvcache, "layer_shard_enabled", False) and params.pp_size != 1:
+            raise ValueError(
+                "DSA LayerSplit Mooncake direct linker requires pp_size=1."
+            )
         return _build_dsa_device_pool_group(
             kvcache, page_size, params.mtp_draft_device_pools
         )

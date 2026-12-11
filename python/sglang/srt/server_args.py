@@ -2965,7 +2965,9 @@ class ServerArgs:
         "Prefetch Mooncake DFS objects into its pinned session cache while "
         "requests wait in the FCFS scheduler queue. Hold admission until "
         "the prefetch is ready on all ranks; failures use the normal external "
-        "load path.",
+        "load path. When disabled, ignore the waiting-queue prefetch limits "
+        "and disable this client's DFS prefetch arena even if its size is "
+        "configured in the environment.",
         NS("memory"),
     ] = False
     mooncake_waiting_queue_dfs_prefetch_max_requests: A[
@@ -2980,12 +2982,6 @@ class ServerArgs:
         "for waiting-queue prefetch. Capped by the request limit.",
         NS("memory"),
     ] = 2
-    mooncake_waiting_queue_dfs_prefetch_max_bytes: A[
-        int,
-        "Maximum estimated active pinned-buffer capacity for waiting-queue "
-        "DFS prefetch per scheduler rank.",
-        NS("memory"),
-    ] = 1073741824
     # -------------------------------------------------------------------------
     # Hierarchical sparse attention
     # -------------------------------------------------------------------------
@@ -2998,6 +2994,28 @@ class ServerArgs:
             help='A dictionary in JSON string format for hierarchical sparse attention configuration. Example: \'{"top_k": 2048, "device_buffer_size": 4096, "host_to_device_ratio": 2}\'',
             aliases=["--hierarchical-sparse-attention-extra-config"],
         ),
+        NS("memory"),
+    ] = None
+    mooncake_dfs_health_probe_interval_s: A[
+        Optional[int],
+        "Interval in seconds between Mooncake DFS read/write health probes.",
+        NS("memory"),
+    ] = None
+    mooncake_dfs_health_failure_threshold: A[
+        Optional[int],
+        "Consecutive Mooncake DFS probe failures required to disable the "
+        "corresponding read or write capability.",
+        NS("memory"),
+    ] = None
+    mooncake_dfs_health_success_threshold: A[
+        Optional[int],
+        "Consecutive successful Mooncake DFS probes required to enable the "
+        "corresponding read or write capability.",
+        NS("memory"),
+    ] = None
+    mooncake_dfs_health_probe_timeout_s: A[
+        Optional[int],
+        "Timeout in seconds for one Mooncake DFS health probe.",
         NS("memory"),
     ] = None
 
@@ -3870,6 +3888,15 @@ class ServerArgs:
         Optional[str],
         "The path of the JSON configuration file for msProbe. If specified, enables msProbe dump.",
         NS("observability"),
+    ] = None
+
+    # Append new fields to preserve existing positional constructor arguments.
+    unified_cache_external_linker_config: A[
+        Optional[str],
+        "Extra configuration for --enable-unified-cache-external-linker as a "
+        "JSON object string, or '@' followed by a JSON/YAML/TOML config file. "
+        "For Mooncake, memory_replica_num and dfs_replica_num control write placement.",
+        NS("memory"),
     ] = None
 
     def __post_init__(self):
@@ -6100,9 +6127,11 @@ class ServerArgs:
                     and self.hicache_storage_backend is not None
                 ):
                     raise NotImplementedError(
-                        "HCU --enable-dsa-cache-layer-split currently supports "
-                        "HiCache L1/L2 only. --hicache-storage-backend (L3) is "
-                        "not layer-shard-aware yet."
+                        "HCU --enable-dsa-cache-layer-split does not support "
+                        "staged HiCache --hicache-storage-backend (L3). Use the "
+                        "Mooncake direct external linker for owned-layer "
+                        "storage (--enable-unified-cache-external-linker "
+                        "--unified-cache-external-linker-backend mooncake)."
                     )
 
             else:
@@ -8304,6 +8333,14 @@ class ServerArgs:
         1) Layout <-> I/O compatibility for direct conflicts.
         2) Storage <-> layout compatibility (may rewrite layout).
         """
+        if (
+            self.unified_cache_external_linker_config is not None
+            and not self.enable_unified_cache_external_linker
+        ):
+            raise ValueError(
+                "--unified-cache-external-linker-config requires "
+                "--enable-unified-cache-external-linker."
+            )
         if self.enable_unified_cache_external_linker:
             if self.enable_hierarchical_cache:
                 raise ValueError(
